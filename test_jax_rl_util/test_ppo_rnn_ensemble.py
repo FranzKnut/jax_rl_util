@@ -44,6 +44,7 @@ class TestPPOEnsembleIntegration(unittest.TestCase):
                     episodes=2,
                     update_steps=1,
                     update_epochs=1,
+                    num_minibatches=2,
                     collect_steps=2,
                     rollout_horizon=2,
                     train_batch_size=2,

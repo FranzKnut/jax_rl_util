@@ -43,7 +43,7 @@ class PPOEnsembleParams(base_ppo.PPOParams):
             model_name="bptt",
             hidden_size=32,
             out_dist="NormalTanh",
-            dist_scale_bounds=(1e-5, 1.0),
+            dist_scale_bounds=(1e-3, 1.0),  # sigma floor as in Brax
         )
     )
     rnn_config: RNNEnsembleConfig | None = (

@@ -100,15 +100,17 @@ def make_table(
         print(pivot, "\n")
     f = f"{{:.{decimals}f}}"
     pm = " $\\pm$ " if fmt == "latex" else " ± "
-    center, std, count = pivot[measure], pivot["std"], pivot["count"]
+    center = pivot[measure]
+    # pivot_table drops all-NaN std columns (single seeds) and empty cells
+    std, count = (pivot.get(k, pd.DataFrame()).reindex_like(center) for k in ("std", "count"))
     # A single seed has no std; show the value alone
-    table = center.map(f.format) + (pm + std.fillna(0).map(f.format)).where(std.notna(), "")
+    table = center.map(f.format) + (pm + std.fillna(0).astype(float).map(f.format)).where(std.notna(), "")
     if bold:
         best = center.eq(center.min() if bold == "min" else center.max())
         wrap = "\\textbf{{{}}}" if fmt == "latex" else "**{}**"
         table = table.where(~best, table.map(wrap.format))
     if show_count:
-        table = table + " (" + count.astype(int).astype(str) + ")"
+        table = table + " (" + count.fillna(0).astype(int).astype(str) + ")"
     table = table.where(center.notna(), "")
     if row_order is not None:
         table = table.reindex(row_order)

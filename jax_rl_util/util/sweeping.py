@@ -15,6 +15,7 @@ of jax_rl_util itself.
 """
 
 import dataclasses
+import itertools
 import os
 import sys
 import time
@@ -41,23 +42,102 @@ class SweepConfig:
 
 # Building sweep configs
 
+Method = typing.Literal["grid", "random", "bayes"]
+
+
+def fixed(value) -> dict:
+    """Sweep param pinned to `value`."""
+    return {"value": value}
+
+
+def grid(*values) -> dict:
+    """Sweep param taking each of `values`."""
+    return {"values": list(values)}
+
+
+def log_uniform(low: float, high: float) -> dict:
+    """Sweep param drawn log-uniformly from [`low`, `high`]."""
+    return {"distribution": "log_uniform_values", "min": low, "max": high}
+
+
+def nested(flat: dict) -> dict:
+    """Expand dotted names (`rnn_config.model_name`) into wandb's nested `parameters` blocks."""
+    out = {}
+    for key, param in flat.items():
+        *parents, leaf = key.split(".")
+        node = out
+        for parent in parents:
+            node = node.setdefault(parent, {"parameters": {}})["parameters"]
+        node[leaf] = param
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class Space:
+    """
+    One named search space.
+
+    Parameters
+    ----------
+    params : dict
+        Sweep params by dotted field name; see `nested`.
+    metric : str, optional
+        Metric to optimize; None leaves the choice to the caller.
+    goal : {"minimize", "maximize"}
+        Direction of `metric`.
+    splits : tuple of dict
+        Axes for fields a grid can't pair up: one sweep per combination of
+        their entries (see `iter_splits`). An entry maps a name suffix to
+        fixed params, or to a function returning them.
+    method : {"grid", "random", "bayes"}
+        Default search method. A space with continuous distributions can't
+        be a grid.
+    runs : int, optional
+        Target runs. For grid, `create_sweep` fails unless it equals the grid size.
+    """
+
+    params: dict
+    metric: str | None = None
+    goal: str = "minimize"
+    splits: tuple[dict, ...] = ()
+    method: Method = "grid"
+    runs: int | None = None
+
+
+def iter_splits(space: Space | None, *args):
+    """
+    Yield `(name, params)` per sweep `space` splits into; `(None, {})` if none.
+
+    Callable split entries are called with `args`; names join with "_".
+    """
+    if space is None or not space.splits:
+        yield None, {}
+        return
+    for combo in itertools.product(*(axis.items() for axis in space.splits)):
+        params = {}
+        for _, p in combo:
+            params |= p(*args) if callable(p) else p
+        yield "_".join(name for name, _ in combo), params
+
 
 def make_sweep_config(
-    params: dict,
+    params: dict | Space,
     config_cls: type | None = None,
     program: str | os.PathLike | None = None,
     name: str | None = None,
-    method: str = "grid",
+    method: str | None = None,
     metric: str | None = None,
-    goal: str = "maximize",
+    goal: str | None = None,
     command: list[str] | None = None,
 ) -> dict:
     """Build a wandb sweep config.
 
     Parameters
     ----------
-    params : dict
-        Sweep parameters.
+    params : dict or Space
+        Sweep parameters, nested as wandb wants them. A `Space` is nested
+        with `nested` and fills in `method`, `metric` and `goal` where those
+        are None.
     config_cls : type, optional
         Dataclass the runs decode their config into. If given, `params` are
         checked against its fields with `check_fields`.
@@ -69,11 +149,11 @@ def make_sweep_config(
     name : str, optional
         Default sweep name.
     method : str, optional
-        Search method: ``"grid"``, ``"random"`` or ``"bayes"``.
+        Search method: ``"grid"`` (default), ``"random"`` or ``"bayes"``.
     metric : str, optional
         Name of the metric to optimize.
     goal : str, optional
-        ``"maximize"`` or ``"minimize"`` `metric`.
+        ``"maximize"`` (default) or ``"minimize"`` `metric`.
     command : list[str], optional
         Command the agent runs. If `program` is given and `command` is not,
         the agent runs `program` with ``--trial``, see `is_trial_run`.
@@ -88,13 +168,16 @@ def make_sweep_config(
     KeyError
         If `params` contain names that `config_cls` has no field for.
     """
+    if isinstance(params, Space):
+        space, params = params, nested(params.params)
+        method, metric, goal = method or space.method, metric or space.metric, goal or space.goal
     if config_cls is not None:
         check_fields(params, config_cls)
-    sweep_config = {"method": method}
+    sweep_config = {"method": method or "grid"}
     if name:
         sweep_config["name"] = name
     if metric:
-        sweep_config["metric"] = {"name": metric, "goal": goal}
+        sweep_config["metric"] = {"name": metric, "goal": goal or "maximize"}
     if program is not None:
         sweep_config["program"] = os.path.relpath(program)
         # No ${args}: runs read the sweep parameters from wandb.config in `with_logger`.

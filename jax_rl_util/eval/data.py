@@ -18,6 +18,7 @@ import pandas as pd
 ENTITY = "franzknut"
 DATA_DIR = "data/eval"
 CONFIG_PREFIX = "config."
+NO_SWEEP = "no_sweep"
 
 _TUPLE_COL = re.compile(r"^\((['\"])(.*)\1,\s*(-?\d+)\)$")
 
@@ -212,8 +213,18 @@ def _is_float(s: str) -> bool:
         return False
 
 
+def _int64_safe(v):
+    """Turn ints outside the int64 range into floats."""
+    if isinstance(v, int) and not isinstance(v, bool) and not -(2**63) <= v < 2**63:
+        return float(v)
+    return v
+
+
 def save_table(df: pd.DataFrame, path: str) -> str:
     """Save a run or history table. Dict columns are stored as JSON strings.
+
+    Ints beyond int64 (wandb reports diverged losses that way) become floats,
+    since neither the JSON reader nor parquet can hold them.
 
     Parameters
     ----------
@@ -230,6 +241,8 @@ def save_table(df: pd.DataFrame, path: str) -> str:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     out = df.copy()
     for c in out.columns:
+        if out[c].dtype == object:
+            out[c] = out[c].map(_int64_safe)
         if out[c].dtype == object and out[c].map(lambda v: isinstance(v, (dict, list))).any():
             out[c] = out[c].map(lambda v: json.dumps(v, default=str) if isinstance(v, (dict, list)) else v)
     if path.endswith(".parquet"):
@@ -362,7 +375,8 @@ def download_runs(
         wandb project(s), ``"name"`` or ``"entity/name"``. With several, each
         sweep is looked up in every project and cached under the one holding it.
     sweeps : list[str], optional
-        Sweep ids. By default all runs of each project go into ``all.<ext>``.
+        Sweep ids. By default every sweep of each project gets its own cache,
+        and runs outside any sweep go into ``no_sweep.<ext>``.
     filters : dict, optional
         Extra wandb API filters (MongoDB style), by default None.
     entity : str, optional
@@ -424,10 +438,19 @@ def _sweep_exists(api, path: str, sweep: str) -> bool:
     return True
 
 
+def _project_sweeps(api, path: str) -> list[str]:
+    """Ids of all sweeps in an ``entity/project``."""
+    entity, name = path.split("/")
+    return [s.id for s in api.project(name, entity).sweeps()]
+
+
 def _download_project(path, sweeps, filters, out_dir, force, history_keys, x_key, max_step, fmt, api):
     """`download_runs` for one ``entity/project`` path; returns the run cache paths."""
+    if sweeps is None:
+        api = api or _wandb_api()
+        sweeps = _project_sweeps(api, path) + [NO_SWEEP]
     paths = []
-    for sweep in sweeps or [None]:
+    for sweep in sweeps:
         out = cache_path(path, sweep, out_dir=out_dir, fmt=fmt)
         out_hist = cache_path(path, sweep, history=True, out_dir=out_dir, fmt=fmt)
         need_hist = bool(history_keys) and (force or not os.path.exists(out_hist))
@@ -436,19 +459,20 @@ def _download_project(path, sweeps, filters, out_dir, force, history_keys, x_key
             paths.append(out)
             continue
         api = api or _wandb_api()
-        _filters = dict(filters or {})
-        if sweep is not None:
-            _filters["sweep"] = sweep
-        print(f"Downloading {path} {sweep or ''} ...")
+        _filters = {**(filters or {}), "sweep": None if sweep == NO_SWEEP else sweep}
+        print(f"Downloading {path} {sweep} ...")
         runs_df, hist_df = _run_rows(api.runs(path, filters=_filters, per_page=100), history_keys, x_key, max_step)
+        if runs_df.empty:
+            print(f"No runs in {path} {sweep}")
+            continue
         runs_df["project"] = path.split("/")[-1]
-        if sweep is not None:
+        if sweep != NO_SWEEP:
             try:
                 runs_df["Sweep_name"] = api.sweep(f"{path}/{sweep}").name
             except Exception:  # noqa: BLE001
                 pass
         # Always write the new format into the project folder; old CSVs stay untouched
-        stem = os.path.join(out_dir, path.split("/")[-1], sweep or "all")
+        stem = os.path.join(out_dir, path.split("/")[-1], sweep)
         out, out_hist = stem + _cache_ext(fmt), stem + "_history" + _cache_ext(fmt)
         print("Saved", save_table(runs_df, out))
         if history_keys:

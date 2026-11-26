@@ -110,7 +110,12 @@ class PPOParams(LoggableConfig):
     rollout_horizon: int = 20
     train_batch_size: int = 512
     update_steps: int = 1
-    update_epochs: int = 256  # Gradient steps per update, one sampled minibatch each
+    # Passes over the rollout per update, as Brax' num_updates_per_batch. Each pass shuffles
+    # the rollout's windows of rollout_horizon steps into num_minibatches minibatches.
+    # With num_minibatches=None, the legacy mode: update_epochs gradient steps, each on
+    # train_batch_size windows sampled with replacement.
+    update_epochs: int = 4
+    num_minibatches: int | None = 4
     fixed_env_rng: bool = False
 
     # Optimization settings
@@ -127,6 +132,11 @@ class PPOParams(LoggableConfig):
     ent_coef: float = 0e-5
     vf_coef: float = 0.5
     anneal_ent: bool = False
+    # Target KL for Brax' adaptive learning rate: after each minibatch the learning rate
+    # is divided by 1.5 if KL > 2 desired_kl and multiplied by 1.5 if KL < desired_kl / 2.
+    # None keeps the learning rate fixed.
+    desired_kl: float | None = None
+    kl_lr_factor_bounds: tuple[float, float] = (1e-2, 10.0)  # Bounds on that factor
 
     sparsity_penalty: float | None = None
 
@@ -520,6 +530,39 @@ def calculate_gae(transitions, values, last_val, gamma=0.99, gae_lambda=0.95):
     return advantages, advantages + transitions.value
 
 
+def adaptive_kl_lr_factor(opt_state, kl, desired_kl, min_factor=1e-2, max_factor=10.0):
+    """
+    Adapt the learning rate to a target KL, as Brax' ``adaptive_kl_learning_rate``.
+
+    Parameters
+    ----------
+    opt_state : tuple
+        State of ``optax.chain(tx, optax.inject_hyperparams(optax.scale)(step_size=1.0))``.
+    kl : jax.Array
+        KL estimate between the rollout policy and the current policy.
+    desired_kl : float
+        Target KL.
+    min_factor, max_factor : float
+        Bounds on the factor that scales the learning rate.
+
+    Returns
+    -------
+    opt_state : tuple
+        Optimizer state with the new factor.
+    factor : jax.Array
+        The new factor.
+    """
+    kl = jax.lax.stop_gradient(kl)
+    scale_state = opt_state[-1]
+    factor = scale_state.hyperparams["step_size"]
+    factor = jnp.where(kl > 2.0 * desired_kl, jnp.maximum(min_factor, factor / 1.5), factor)
+    factor = jnp.where(
+        (kl < desired_kl / 2.0) & (kl > 0.0), jnp.minimum(max_factor, factor * 1.5), factor
+    )
+    scale_state = scale_state._replace(hyperparams={**scale_state.hyperparams, "step_size": factor})
+    return (*opt_state[:-1], scale_state), factor
+
+
 def make_train(
     config: PPOParams,
     logger: DummyLogger,
@@ -548,6 +591,20 @@ def make_train(
             action_clip = (1 - 1e-4) * action_clip
 
     print_env_info(env_info)
+
+    if config.num_minibatches:
+        n_windows = config.env_params.batch_size * config.collect_steps // config.rollout_horizon
+        if config.collect_steps % config.rollout_horizon or n_windows % config.num_minibatches:
+            raise ValueError(
+                f"collect_steps={config.collect_steps} must be a multiple of rollout_horizon="
+                f"{config.rollout_horizon}, and the {n_windows} windows per rollout must split "
+                f"into num_minibatches={config.num_minibatches}."
+            )
+        if config.update_epochs > 32:
+            print(
+                f"WARNING: update_epochs={config.update_epochs} passes over each rollout. "
+                "It counts passes, not gradient steps, when num_minibatches is set."
+            )
 
     def train(key_main):
         """Train Actor and Critic.
@@ -634,6 +691,9 @@ def make_train(
                 {"train": tx, "frozen": optax.set_to_zero()},
                 network.param_labels(network_params),
             )
+        if config.desired_kl:
+            # Scales the updates by a factor that adaptive_kl_lr_factor adjusts
+            tx = optax.chain(tx, optax.inject_hyperparams(optax.scale)(step_size=1.0))
         train_state = TrainState.create(
             apply_fn=network.apply,
             params=network_params,
@@ -903,9 +963,10 @@ def make_train(
             batch_major = jax.tree_util.tree_map(
                 lambda x: jnp.swapaxes(x, 0, 1), (traj_batch, gae, val)
             )
-            # Add to buffer
-            buffer_state = buffer.init(jax.tree.map(lambda x: x[0][0], batch_major))
-            buffer_state = buffer.add(buffer_state, batch_major)
+            if not config.num_minibatches:
+                # Add to buffer
+                buffer_state = buffer.init(jax.tree.map(lambda x: x[0][0], batch_major))
+                buffer_state = buffer.add(buffer_state, batch_major)
 
             # UPDATE NETWORK
             def _update_epoch(update_state, unused):
@@ -979,7 +1040,10 @@ def make_train(
                         if config.ent_coef:
                             total_loss -= entropy_schedule(epoch) * entropy
 
+                        # KL(pi_old || pi_new) estimate, always >= 0 (Schulman's k3)
+                        approx_kl = ((ratio - 1.0) - diff).mean()
                         loss_info = {
+                            "approx_kl": approx_kl,
                             "value_loss": value_loss,
                             "loss_actor": loss_actor,
                             "entropy": entropy,
@@ -1008,26 +1072,53 @@ def make_train(
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
                     (total_loss, loss_info), grads = grad_fn(train_state.params)
+                    if config.desired_kl:
+                        opt_state, lr_factor = adaptive_kl_lr_factor(
+                            train_state.opt_state,
+                            loss_info["approx_kl"],
+                            config.desired_kl,
+                            *config.kl_lr_factor_bounds,
+                        )
+                        train_state = train_state.replace(opt_state=opt_state)
+                        loss_info["lr_factor"] = lr_factor
                     train_state = train_state.apply_gradients(grads=grads)
                     return train_state, loss_info
 
                 rng, _rng = jax.random.split(rng)
-                minibatch = buffer.sample(buffer_state, _rng)
-                experience = jax.tree_util.tree_map(
-                    lambda x: jnp.swapaxes(x, 0, 1), minibatch.experience
-                )
-
-                # batch_indices = jrandom.choice(
-                #     _rng, config.env_params.batch_size, (config.train_batch_size,), replace=False
-                # )
-                # experience = jax.tree.map(lambda x: x[batch_indices], batch_major)
-
-                # Swap axes back to time major
-                # experience = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), experience)
-
-                train_state, loss_info = _update_minbatch(train_state, experience)
+                if config.num_minibatches:
+                    # One pass over all windows in shuffled minibatches, as in Brax PPO
+                    perm = jax.random.permutation(_rng, n_windows)
+                    minibatches = jax.tree.map(
+                        lambda x: x[perm].reshape(
+                            config.num_minibatches, -1, *x.shape[1:]
+                        ),
+                        windows,
+                    )
+                    # Time major within each minibatch: (M, T, B, ...)
+                    minibatches = jax.tree.map(
+                        lambda x: jnp.swapaxes(x, 1, 2), minibatches
+                    )
+                    train_state, loss_info = jax.lax.scan(
+                        _update_minbatch, train_state, minibatches
+                    )
+                else:
+                    minibatch = buffer.sample(buffer_state, _rng)
+                    experience = jax.tree_util.tree_map(
+                        lambda x: jnp.swapaxes(x, 0, 1), minibatch.experience
+                    )
+                    train_state, loss_info = _update_minbatch(train_state, experience)
                 update_state = (train_state, rng)
                 return update_state, loss_info
+
+            if config.num_minibatches:
+                # Cut the batch major rollout (B, T, ...) into windows (B * T / H, H, ...)
+                windows = jax.tree.map(
+                    lambda x: x.reshape(
+                        -1, config.rollout_horizon, *x.shape[2:]
+                    ),
+                    batch_major,
+                )
+                n_windows = jax.tree.leaves(windows)[0].shape[0]
 
             update_state = (train_state, rng)
             update_state, loss_info = jax.lax.scan(
