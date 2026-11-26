@@ -344,6 +344,11 @@ def get_current_lrs(
     omit_static: bool = False,
 ):
     """Get current learning rate from optimizer state."""
+    # Masking (e.g. for a frozen encoder) adds a state wrapper, but does
+    # not change the learning rate of the wrapped optimizer.
+    while isinstance(opt_state, optax.MaskedState):
+        opt_state = opt_state.inner_state
+
     if omit_static and opt_config is None:
         print(
             "WARNING: omit_static is True, but no opt_config provided. Returning all learning rates."
@@ -398,8 +403,13 @@ def get_current_lrs(
         _reduce_on_plateau = (
             False if opt_config is None else opt_config.reduce_on_plateau
         )
-        reduce_on_plateau_lr = opt_state[3][3].scale if _reduce_on_plateau else 1
-        lrs["LR/learning_rate"] = opt_state[1]["learning_rate"] * reduce_on_plateau_lr
+        inner_state = opt_state.inner_state
+        if isinstance(inner_state, optax.MultiStepsState):
+            inner_state = inner_state.inner_opt_state
+        reduce_on_plateau_lr = inner_state[3].scale if _reduce_on_plateau else 1
+        lrs["LR/learning_rate"] = (
+            opt_state.hyperparams["learning_rate"] * reduce_on_plateau_lr
+        )
     return lrs
 
 
