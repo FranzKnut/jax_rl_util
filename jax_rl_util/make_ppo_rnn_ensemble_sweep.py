@@ -39,7 +39,7 @@ PARAMS = {
     "optimizer_params": {
         "parameters": {
             "opt_name": {"value": "adam"},
-            "learning_rate": {"values": [1e-3]},
+            "learning_rate": {"values": [3e-4]},
         }
     },
     # RNN ensemble
@@ -47,7 +47,7 @@ PARAMS = {
     "model_config": {
         "parameters": {
             "model_name": {"values": ["bptt", "lru", "lrc"]},
-            "hidden_size": {"value": 64},
+            "hidden_size": {"value": 32},
             "num_layers": {"value": 2},
             "num_modules": {"values": [1, 5]},
         }
