@@ -22,7 +22,9 @@ import jax.random as jrandom
 from jax_rtrl.util.checkpointing import (
     checkpointing,
     restore_config,
+    restore_normalization,
     restore_remote,
+    save_normalization,
 )
 from matplotlib import pyplot as plt
 import numpy as np
@@ -35,7 +37,6 @@ from tqdm import trange
 from jax_rl_util.envs import EnvironmentConfig, print_env_info
 from jax_rl_util.util.logging_util import (
     DummyLogger,
-    LoggableConfig,
     log_norms,
     update_nested_dict,
     with_logger,
@@ -48,6 +49,7 @@ from jax_rl_util.envs.environments import (
 from jax_rl_util.envs.wrappers import Env, VmapWrapper
 from jax_rl_util.optimizers import OptimizerConfig, make_optimizer_for_model
 from jax_rl_util.util import running_statistics
+from jax_rl_util.util.rl_params import RLParams, process_reward
 
 # jax.config.update("jax_disable_jit", True)
 # jax.config.update("jax_debug_nans", True)
@@ -63,18 +65,14 @@ jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
 
 
 @dataclass
-class PPOParams(LoggableConfig):
-    """Parameters for PPO."""
+class PPOParams(RLParams):
+    """Parameters for PPO. Shared RL settings are documented in `RLParams`."""
 
     project_name: str | None = "PPO-RNN"
     logging: str | None = None
     debug: int = 0
     seed: int = -1
-    log_norms: bool = False
     save_model: bool = False
-    ckpt_path: str | None = None  # path or wandb run id
-    fresh: bool = True  # Only load the hyperparameters, not the model
-    record_best_eval_episode: bool = False
     deterministic_eval: bool = True
     measure_time: bool = False
 
@@ -93,19 +91,12 @@ class PPOParams(LoggableConfig):
     model: str = "CTRNN"
     dt: float = 1.0
     num_units: int = 32
-    meta_rl: bool = False
     act_dist_name: str = "normal"
 
     # Training Settings
-    episodes: int = 1000
     patience: int = 400
     eval_every: int = 1
-    render_every_evals: int = 1
-    render: bool = False
-    render_start: int = 0
-    render_steps: int = 200
     eval_steps: int = 5000
-    eval_batch_size: int = 10
     collect_steps: int = 100
     rollout_horizon: int = 20
     train_batch_size: int = 512
@@ -125,7 +116,6 @@ class PPOParams(LoggableConfig):
             learning_rate=3e-4,
         )
     )
-    gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     clip_value: bool = True  # Clip value updates to clip_eps around the rollout value
@@ -673,6 +663,7 @@ def make_train(
                 restored_cfg["ckpt_path"] = config.ckpt_path
             config = type(config).from_dict(restored_cfg, drop_extra_fields=True)
 
+        resumed = network_params is not None
         if network_params is None:
             network_params = init_params
 
@@ -711,26 +702,58 @@ def make_train(
             init_params, _rng, obsv.shape, method=network.initialize_carry
         )
 
-        # Set up running statistics
+        # Set up running statistics, see RLParams. Fixed within a rollout.
+        saved_stats = (restore_normalization(ckpt_path) if resumed else None) or {}
+        normalizer_state = {"obs": None, "reward": None}
         if config.normalize_obs:
-            normalizer_state = running_statistics.init_state(obsv[0])
-            normalize = running_statistics.normalize
-        else:
-            normalizer_state = None
+            normalizer_state["obs"] = running_statistics.init_state(obsv[0])
+        if config.normalize_reward or config.scale_reward:
+            # Statistics of the reward, or of the discounted return for scale_reward
+            normalizer_state["reward"] = running_statistics.init_state(env_state.reward[0])
+        for part, state in normalizer_state.items():
+            if state is not None and part in saved_stats:
+                # Resuming, so continue with the saved statistics
+                normalizer_state[part] = running_statistics.state_from_dict(state, saved_stats[part])
+        # Discounted return per env, as in RTRRL
+        normalizer_state["return_trace"] = jnp.ones_like(env_state.reward, dtype=jnp.float32)
 
-            def normalize(x, y):
-                return x  # noqa
+        def _process_reward(reward, _normalizer_state):
+            return process_reward(
+                reward, _normalizer_state["reward"], config.normalize_reward, config.scale_reward
+            )
 
-        def _policy_input(obs, prev_act, prev_rew, _normalizer_state):
+        def _policy_input(obs, prev_act, prev_rew, done, _normalizer_state):
             """Normalize raw observations and append previous action and reward for meta-RL."""
-            x = normalize(obs, _normalizer_state)
+            x = obs
+            if config.normalize_obs:
+                x = running_statistics.normalize(x, _normalizer_state["obs"])
             if obs_transform_fn is not None:
                 x = obs_transform_fn(x)
             if config.meta_rl:
+                prev_act = jnp.where(done[..., None].astype(bool), 0.0, prev_act)
+                prev_rew = _process_reward(prev_rew, _normalizer_state)
                 x = jnp.concatenate(
                     [x, prev_act, prev_rew.reshape((*x.shape[:-1], 1))], axis=-1
                 )
             return x
+
+        def _update_reward_statistics(_normalizer_state, rewards, dones):
+            """Update the reward statistics with a rollout of shape (T, B)."""
+            reward_rms = _normalizer_state["reward"]
+            return_trace = _normalizer_state["return_trace"]
+            if config.normalize_reward:
+                reward_rms = running_statistics.update(reward_rms, rewards)
+            if config.scale_reward:
+
+                def _trace_step(trace, step):
+                    _reward, _done = step
+                    not_done = 1 - _done.reshape(trace.shape).astype(trace.dtype)
+                    trace = config.gamma * not_done * trace + _reward.reshape(trace.shape)
+                    return trace, trace
+
+                return_trace, traces = jax.lax.scan(_trace_step, return_trace, (rewards, dones))
+                reward_rms = running_statistics.update(reward_rms, traces)
+            return {**_normalizer_state, "reward": reward_rms, "return_trace": return_trace}
 
         def _env_action(action):
             """Map a policy sample to the action sent to the env."""
@@ -789,6 +812,7 @@ def make_train(
                     _env_state.obs[None],
                     last_act[None],
                     _env_state.reward[None],
+                    _env_state.done[None],
                     _normalizer_state,
                 )
                 ac_in = (x, _env_state.done[None, :])
@@ -875,7 +899,7 @@ def make_train(
 
                 # SELECT ACTION
                 x = _policy_input(
-                    env_state.obs, last_act, env_state.reward, _normalizer_state
+                    env_state.obs, last_act, env_state.reward, env_state.done, _normalizer_state
                 )
                 ac_in = (x[None], env_state.done[None, :])
                 next_hstate, pi, value = network.apply(
@@ -944,15 +968,16 @@ def make_train(
             # CALCULATE ADVANTAGES
             # Compute the last value
             x = _policy_input(
-                env_state.obs, re_action, env_state.reward, _normalizer_state
+                env_state.obs, re_action, env_state.reward, env_state.done, _normalizer_state
             )
             ac_in = (x[None], env_state.done[None, :])
             _, _, _last_val = network.apply(
                 train_state.params, hstate, ac_in, rngs={"default": rng}
             )
 
+            # Learn from the processed reward, log the raw one
             gae, val = calculate_gae(
-                traj_batch,
+                traj_batch._replace(reward=_process_reward(traj_batch.reward, _normalizer_state)),
                 traj_batch.value,
                 _last_val[0],
                 config.gamma,
@@ -986,6 +1011,7 @@ def make_train(
                             transition.obs,
                             transition.prev_action,
                             transition.prev_reward,
+                            transition.prev_done,
                             _normalizer_state,
                         )
                         _, pi, v_hat = network.apply(
@@ -1127,9 +1153,13 @@ def make_train(
 
             # UPDATE NORMALIZER after the loss, which must see the rollout's statistics
             if config.normalize_obs:
-                _normalizer_state = running_statistics.update(
-                    _normalizer_state, traj_batch.obs
-                )
+                _normalizer_state = {
+                    **_normalizer_state,
+                    "obs": running_statistics.update(_normalizer_state["obs"], traj_batch.obs),
+                }
+            _normalizer_state = _update_reward_statistics(
+                _normalizer_state, traj_batch.reward, traj_batch.done
+            )
             runner_state = (
                 update_state[0],
                 env_state,
@@ -1170,7 +1200,7 @@ def make_train(
         initial_eval_reward, _traj = eval_model(runner_state[0].params, runner_state[2])
         best_eval_reward = -np.inf
         eval_reward = initial_eval_reward
-        best_params = runner_state[0].params
+        best_params, best_normalizer = runner_state[0].params, runner_state[2]
         steps_since_best = 0
         logger["initial_eval"] = initial_eval_reward
         print(f"Initial eval reward: {initial_eval_reward:.2f}")
@@ -1216,7 +1246,7 @@ def make_train(
                             "best_eval_reward"
                         ] = float(eval_reward)
                         trajectories = _traj
-                        best_params = runner_state[0].params
+                        best_params, best_normalizer = runner_state[0].params, runner_state[2]
                     else:
                         steps_since_best += 1
                     log_steps = (
@@ -1284,6 +1314,14 @@ def make_train(
             # Save the best model
             if config.save_model:
                 save_model(best_params)
+                save_normalization(
+                    ckpt_path,
+                    {
+                        part: running_statistics.state_to_dict(best_normalizer[part])
+                        for part in ("obs", "reward")
+                        if best_normalizer[part] is not None
+                    },
+                )
                 logger.log_model("best_model", ckpt_path)
                 print("Uploaded best model to wandb.")
             if config.record_best_eval_episode and trajectories is not None:

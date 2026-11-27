@@ -26,6 +26,7 @@ from typing import Any, Iterable, Mapping, Optional, Tuple, Union
 from flax import struct
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 # Define types for nested arrays and tensors.
 NestedArray = jnp.ndarray
@@ -256,3 +257,48 @@ def denormalize(batch: NestedArray,
     return data * std + mean
 
   return jax.tree_util.tree_map(denormalize_leaf, batch, mean_std.mean, mean_std.std)
+
+
+_SAVED_FIELDS = ('mean', 'summed_variance', 'std')
+
+
+def state_to_dict(state: RunningStatisticsState) -> dict:
+  """Convert array-valued running statistics to numpy for saving.
+
+  Returns
+  -------
+  dict
+      ``{"mean", "summed_variance", "std", "count"}``, the per-part format of
+      `jax_rtrl.util.checkpointing.save_normalization`.
+  """
+  saved = {f: np.asarray(getattr(state, f)) for f in _SAVED_FIELDS}
+  saved['count'] = np.asarray(int(np.rint(state.count)), dtype=np.int64)
+  return saved
+
+
+def state_from_dict(template: RunningStatisticsState,
+                    saved: dict) -> RunningStatisticsState:
+  """Rebuild running statistics from `state_to_dict` output.
+
+  Parameters
+  ----------
+  template : RunningStatisticsState
+      Freshly initialized statistics, used for shapes and dtypes.
+  saved : dict
+      Saved fields.
+
+  Raises
+  ------
+  ValueError
+      If the saved statistics don't match the template's shape.
+  """
+  new = {}
+  for f in _SAVED_FIELDS:
+    current = getattr(template, f)
+    value = np.asarray(saved[f])
+    if value.shape != current.shape:
+      raise ValueError(
+          f'Saved statistics have shape {value.shape}, expected {current.shape}.')
+    new[f] = jnp.asarray(value, dtype=current.dtype)
+  new['count'] = jnp.asarray(saved['count'], dtype=template.count.dtype)
+  return template.replace(**new)

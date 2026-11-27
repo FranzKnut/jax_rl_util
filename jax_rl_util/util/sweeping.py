@@ -170,7 +170,11 @@ def make_sweep_config(
     """
     if isinstance(params, Space):
         space, params = params, nested(params.params)
-        method, metric, goal = method or space.method, metric or space.metric, goal or space.goal
+        method, metric, goal = (
+            method or space.method,
+            metric or space.metric,
+            goal or space.goal,
+        )
     if config_cls is not None:
         check_fields(params, config_cls)
     sweep_config = {"method": method or "grid"}
@@ -181,7 +185,12 @@ def make_sweep_config(
     if program is not None:
         sweep_config["program"] = os.path.relpath(program)
         # No ${args}: runs read the sweep parameters from wandb.config in `with_logger`.
-        command = command or ["${env}", "${interpreter}", *_program_target(program), TRIAL_FLAG]
+        command = command or [
+            "${env}",
+            "${interpreter}",
+            *_program_target(program),
+            TRIAL_FLAG,
+        ]
     if command is not None:
         sweep_config["command"] = command
     sweep_config["parameters"] = params
@@ -413,7 +422,7 @@ def create_sweep_interactively(
 ) -> str:
     """Create a wandb sweep, asking for confirmation and a sweep name.
 
-    A description of the sweep is written to ``sweeps/<name>.txt``.
+    A description of the sweep is written to ``sweeps/<name>.md``.
     For more info on the config format, see the wandb documentation.
 
     Parameters
@@ -480,7 +489,6 @@ def create_sweep_interactively(
 
     os.makedirs("sweeps", exist_ok=True)
     lines = [
-        "---",
         f"## Sweep {name} ({sweep_id})",
         "Created at: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
         f"Est. runs: {est_runs}",
@@ -489,6 +497,8 @@ def create_sweep_interactively(
         "",
         "**Description**",
         *[f"- {k}: {_format_values(v)}" for k, v in swept.items()],
+        "",
+        "---",
         "",
     ]
     if git_hash is not None:
@@ -502,7 +512,7 @@ def create_sweep_interactively(
         lines.append(f"Launch: {launch}")
         print(f"Created sweep {sweep_path}. Start an agent with:")
         print(launch)
-    with open(f"sweeps/{name}.txt", "w") as f:
+    with open(f"sweeps/{name}.md", "w") as f:
         f.write("\n".join(lines) + "\n")
 
     return sweep_path, est_runs
