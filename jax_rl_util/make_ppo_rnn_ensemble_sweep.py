@@ -77,5 +77,5 @@ if __name__ == "__main__":
                 goal="maximize",
                 name=name,
             ),
-            PPOEnsembleParams(),
+            PPOEnsembleParams(repo="tuwien_roboracer"),
         )

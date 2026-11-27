@@ -82,5 +82,5 @@ if __name__ == "__main__":
                 metric="best_eval_reward",
                 goal="maximize",
             ),
-            BraxBaselineConfig(),
+            BraxBaselineConfig(repo="tuwien_roboracer"),
         )
