@@ -10,7 +10,9 @@
 # All server-specific settings (env activation, sbatch args, job setup) live in
 # the SERVER SPECIFIC CONFIGURATION block below; job_slurm.sh is generic.
 
-repo_dir="RTRRL"
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+repo_dir=$(basename "$repo_root")
+repo_url=$(git -C "$repo_root" remote get-url origin 2>/dev/null)
 usage="usage: ./launch_batch_slurm.sh [--no-prep] [--gpu] [--server vsc5|datalab] <command> [jobs_per_server]"
 
 skip_prep=0
@@ -40,7 +42,7 @@ case "$server" in
         # micromamba, not mamba: the alias isn't expanded in non-interactive bash
         activate="source ~/.bashrc && micromamba activate jax"
         # NVCC needs a writable tmp dir with enough space
-        job_setup="export TMPDIR=/scratch/tmp && mkdir -p \$TMPDIR && source ~/.bashrc"
+        job_setup="export TMPDIR=/scratch/tmp && mkdir -p \$TMPDIR && source ~/.bashrc && micromamba activate jax"
         sbatch_args="--mem=200GB"
         cpu_args="--partition=CPU-amd"
         gpu_args="--gpus=1"
@@ -64,10 +66,12 @@ if (( use_gpu )); then
     sbatch_args="$sbatch_args $gpu_args"
 else
     sbatch_args="$sbatch_args $cpu_args"
+    # CPU nodes: skip the CUDA plugin, which breaks when it doesn't match the jax version
+    job_setup="${job_setup:+$job_setup && }export JAX_PLATFORMS=cpu"
 fi
 
 slurm_out_dir="slurm_out"
-install="git clone git@github.com:FranzKnut/RTRRL.git && cd $repo_dir && $activate && poetry update"
+install="git clone ${repo_url:?no git remote 'origin' found} $repo_dir && cd $repo_dir && $activate && poetry update"
 prep="git pull && { $activate && poetry update; }"
 
 cmd=${1:?$usage}

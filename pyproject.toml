@@ -16,7 +16,7 @@ popjym    = { git = "https://github.com/EdanToledo/popjym.git", branch = "main" 
 # mujoco_menagerie         = { git = "https://github.com/google-deepmind/mujoco_menagerie", branch = "main" }
 simple-parsing = "^0.1.6"
 jaxtyping      = "*"
-jax            = "*"
+jax            = "0.6.2"
 distrax        = "*"
 box2d          = "^2.3.10"
 pygame         = "^2.6.1"
