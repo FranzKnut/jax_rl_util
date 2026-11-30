@@ -251,10 +251,18 @@ def make_optimizer(config: OptimizerConfig) -> optax.GradientTransformation:
             else optax.identity(),
         )
         if config.multi_step is not None and config.multi_step > 1:
-            optimizer = optax.MultiSteps(
+            multi_steps = optax.MultiSteps(
                 optimizer,
                 every_k_schedule=config.multi_step,
                 use_grad_mean=True,
+            )
+            optimizer = (
+                base.GradientTransformationExtraArgs(
+                    init=multi_steps.init,
+                    update=multi_steps.update,
+                )
+                if config.reduce_on_plateau
+                else multi_steps
             )
         return optimizer
 
