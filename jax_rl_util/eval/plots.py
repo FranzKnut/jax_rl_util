@@ -103,6 +103,7 @@ def boxplot(
     figsize=None,
     sharey: bool = False,
     rot: float = 30,
+    reference: str = "",
     **finish_kw,
 ):
     """Box plot of ``value`` per ``by`` group, one subplot per ``split_by`` value.
@@ -129,6 +130,9 @@ def boxplot(
         Share the y axis, by default False.
     rot : float, optional
         Tick label rotation, by default 30.
+    reference : str, optional
+        Pandas query of rows drawn as dotted lines at their median per label,
+        instead of as boxes (e.g. a baseline), by default none.
     **finish_kw
         ``title``, ``ylim``, ``xlim``, ``ylabel``, ``xlabel``, ``logy``.
 
@@ -137,15 +141,25 @@ def boxplot(
     matplotlib.figure.Figure
     """
     df = df.assign(_label=df.apply(label_fn, axis=1) if label_fn else group_label(df, by))
+    is_ref = df.eval(reference).fillna(False).astype(bool) if reference else pd.Series(False, index=df.index)
+    df = df.assign(_ref=is_ref)
+    ref_labels = ordered(df.loc[df["_ref"], "_label"].unique(), order)
     splits = _splits(df, split_by, split_order)
     fig, axes = _subplots(len(splits), figsize, rows, sharey)
     for ax, (key, d) in zip(axes, splits, strict=True):
-        labels = ordered(d["_label"].unique(), order)
-        ax.boxplot([d.loc[d["_label"] == lab, value].dropna().to_numpy() for lab in labels])
+        boxes, refs = d[~d["_ref"]], d[d["_ref"]]
+        labels = ordered(boxes["_label"].unique(), order)
+        ax.boxplot([boxes.loc[boxes["_label"] == lab, value].dropna().to_numpy() for lab in labels])
         ax.set_xticks(range(1, len(labels) + 1))
         ax.set_xticklabels(labels, rotation=rot, ha="right" if rot else "center")
+        for i, lab in enumerate(ref_labels):
+            y = refs.loc[refs["_label"] == lab, value].median()
+            if pd.notna(y):
+                ax.axhline(y, ls=":", color=f"C{i}", label=lab)
         ax.set_title(str(key))
         ax.grid(alpha=0.3)
+    if ref_labels:
+        axes[0].legend()
     return _finish(fig, axes, **finish_kw)
 
 

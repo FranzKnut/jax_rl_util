@@ -51,7 +51,7 @@ PARAMS = {
             "init_kwargs": {
                 "parameters": {
                     "backend": {
-                        "values": ["spring"]
+                        "values": ["mjx", "generalized", "positional"]
                     },  # "mjx", "generalized", "positional"
                 }
             },

@@ -65,6 +65,7 @@ class EvalConfig:
     normalize_by: list[str] = field(default_factory=list)
     order: list[str] = field(default_factory=list)  # preferred order of by labels
     split_order: list[str] = field(default_factory=list)
+    reference: str = ""  # pandas query of rows drawn as dotted lines, not boxes (box plots)
 
     # Plot options
     agg: str = "mean"
@@ -242,7 +243,7 @@ def make_output(cfg: EvalConfig, df: pd.DataFrame, suffix: str = ""):
     if cfg.kind == "box":
         print(df.groupby([*cfg.split_by, *cfg.by], dropna=False)[value].count().to_string())
         fig = P.boxplot(df, value, cfg.by, cfg.split_by, cfg.order, cfg.split_order, cfg.label_fn, cfg.rows,
-                        sharey=cfg.sharey, rot=cfg.rot, **common)
+                        sharey=cfg.sharey, rot=cfg.rot, reference=cfg.reference, **common)
     elif cfg.kind == "bar":
         fig = P.barplot(df, value, cfg.by, cfg.split_by, cfg.agg, cfg.err, cfg.order, cfg.split_order,
                         cfg.colors or None, cfg.rows, sharey=cfg.sharey, rot=cfg.rot, **common)
