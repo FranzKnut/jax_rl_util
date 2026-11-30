@@ -463,6 +463,41 @@ class ActorCriticRNN(nn.Module):
         )
 
 
+def raw_sample(pi: distrax.Distribution, seed, deterministic: bool = False):
+    """
+    Sample from the innermost base of a (possibly nested) transformed distribution.
+
+    For e.g. NormalTanh this is the pre-tanh Gaussian sample, as stored by Brax.
+    Other distributions are sampled as is.
+    """
+    if isinstance(pi, distrax.Transformed):
+        return raw_sample(pi.distribution, seed, deterministic)
+    return pi.mode() if deterministic else pi.sample(seed=seed)
+
+
+def squash(pi: distrax.Distribution, raw: jax.Array) -> jax.Array:
+    """Map a raw sample through all bijectors of `pi`."""
+    if isinstance(pi, distrax.Transformed):
+        return pi.bijector.forward(squash(pi.distribution, raw))
+    return raw
+
+
+def raw_log_prob(pi: distrax.Distribution, raw: jax.Array) -> jax.Array:
+    """
+    Log-probability of ``squash(pi, raw)`` computed from the raw sample.
+
+    Notes
+    -----
+    Uses ``log p(raw) - sum log|det J(raw)|`` like Brax, so saturated tanh
+    actions keep finite log-probs. Inverting the squashed action with atanh
+    instead returns about -1e9 once tanh rounds to 1 in float32.
+    """
+    if isinstance(pi, distrax.Transformed):
+        inner = squash(pi.distribution, raw)
+        return raw_log_prob(pi.distribution, raw) - pi.bijector.forward_log_det_jacobian(inner)
+    return pi.log_prob(raw)
+
+
 class Transition(NamedTuple):
     """A transition used in batch updates."""
 
@@ -819,12 +854,9 @@ def make_train(
                 next_hstate, pi, value = network.apply(
                     params, prev_hstate, ac_in, rngs={"default": _rng}
                 )
-                if config.deterministic_eval:
-                    action = pi.mode()
-                else:
-                    action = pi.sample(seed=_rng)
-                log_prob = pi.log_prob(action)
-                action = _env_action(action)
+                raw_action = raw_sample(pi, _rng, config.deterministic_eval)
+                log_prob = raw_log_prob(pi, raw_action)
+                action = _env_action(squash(pi, raw_action))
                 value, action, log_prob = (
                     value.squeeze(0),
                     action.squeeze(0),
@@ -905,10 +937,10 @@ def make_train(
                 next_hstate, pi, value = network.apply(
                     train_state.params, prev_hstate, ac_in, rngs={"default": _rng}
                 )
-                # Store the raw sample so the loss sees the same log-prob
-                raw_action = pi.sample(seed=_rng)
-                log_prob = pi.log_prob(raw_action)
-                action = _env_action(raw_action)
+                # Store the pre-squash sample so the loss sees the same log-prob
+                raw_action = raw_sample(pi, _rng)
+                log_prob = raw_log_prob(pi, raw_action)
+                action = _env_action(squash(pi, raw_action))
                 value, raw_action, action, log_prob = (
                     value.squeeze(0),
                     raw_action.squeeze(0),
@@ -1020,7 +1052,7 @@ def make_train(
                             (x, transition.prev_done),
                             rngs={"default": rng},
                         )
-                        log_prob = pi.log_prob(transition.action)
+                        log_prob = raw_log_prob(pi, transition.action)
 
                         # CALCULATE VALUE LOSS
                         value_losses = jnp.square(_val - v_hat)
