@@ -1,8 +1,8 @@
-## Sweep PPO ensemble LRC ablation (3hwyvmva)
-Created at: 2026-11-28 01:03:20
+## Sweep PPO ensemble LRC ablation (940al7yn)
+Created at: 2026-11-30 23:56:02
 Est. runs: 16
 
-> ID:   3hwyvmva
+> ID:   940al7yn
 
 **Description**
 - seed: 1, 2
@@ -12,6 +12,6 @@ Est. runs: 16
 
 ---
 
-Git hash: 36bb89c
-URL: https://wandb.ai/franzknut/ppo_rnn_ensemble/sweeps/3hwyvmva
-Launch: ./launch_batch_slurm.sh "wandb agent franzknut/ppo_rnn_ensemble/3hwyvmva" 16
+Git hash: c924ed7
+URL: https://wandb.ai/tuwien_roboracer/ppo_rnn_ensemble/sweeps/940al7yn
+Launch: ./launch_batch_slurm.sh "wandb agent tuwien_roboracer/ppo_rnn_ensemble/940al7yn" 16
