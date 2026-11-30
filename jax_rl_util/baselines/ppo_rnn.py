@@ -22,7 +22,9 @@ import jax.random as jrandom
 from jax_rtrl.util.checkpointing import (
     checkpointing,
     restore_config,
+    restore_normalization,
     restore_remote,
+    save_normalization,
 )
 from matplotlib import pyplot as plt
 import numpy as np
@@ -35,7 +37,6 @@ from tqdm import trange
 from jax_rl_util.envs import EnvironmentConfig, print_env_info
 from jax_rl_util.util.logging_util import (
     DummyLogger,
-    LoggableConfig,
     log_norms,
     update_nested_dict,
     with_logger,
@@ -48,6 +49,7 @@ from jax_rl_util.envs.environments import (
 from jax_rl_util.envs.wrappers import Env, VmapWrapper
 from jax_rl_util.optimizers import OptimizerConfig, make_optimizer_for_model
 from jax_rl_util.util import running_statistics
+from jax_rl_util.util.rl_params import RLParams, process_reward
 
 # jax.config.update("jax_disable_jit", True)
 # jax.config.update("jax_debug_nans", True)
@@ -63,18 +65,14 @@ jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
 
 
 @dataclass
-class PPOParams(LoggableConfig):
-    """Parameters for PPO."""
+class PPOParams(RLParams):
+    """Parameters for PPO. Shared RL settings are documented in `RLParams`."""
 
     project_name: str | None = "PPO-RNN"
     logging: str | None = None
     debug: int = 0
     seed: int = -1
-    log_norms: bool = False
     save_model: bool = False
-    ckpt_path: str | None = None  # path or wandb run id
-    fresh: bool = True  # Only load the hyperparameters, not the model
-    record_best_eval_episode: bool = True
     deterministic_eval: bool = True
     measure_time: bool = False
 
@@ -86,34 +84,29 @@ class PPOParams(LoggableConfig):
             batch_size=128,
         )
     )
-    dt: float = 1.0
     normalize_obs: bool = False
-    normalize_gae: bool = False
+    normalize_gae: bool = True
 
     # Model Settings
     model: str = "CTRNN"
     dt: float = 1.0
     num_units: int = 32
-    meta_rl: bool = False
     act_dist_name: str = "normal"
-    log_norms: bool = False
-    record_best_eval_episode: bool = False
 
     # Training Settings
-    episodes: int = 1000
     patience: int = 400
     eval_every: int = 1
-    render_every_evals: int = 1
-    render: bool = False
-    render_start: int = 0
-    render_steps: int = 200
     eval_steps: int = 5000
-    eval_batch_size: int = 10
     collect_steps: int = 100
     rollout_horizon: int = 20
-    train_batch_size: int = 256
-    update_steps: int = 10
+    train_batch_size: int = 512
+    update_steps: int = 1
+    # Passes over the rollout per update, as Brax' num_updates_per_batch. Each pass shuffles
+    # the rollout's windows of rollout_horizon steps into num_minibatches minibatches.
+    # With num_minibatches=None, the legacy mode: update_epochs gradient steps, each on
+    # train_batch_size windows sampled with replacement.
     update_epochs: int = 4
+    num_minibatches: int | None = 4
     fixed_env_rng: bool = False
 
     # Optimization settings
@@ -123,12 +116,17 @@ class PPOParams(LoggableConfig):
             learning_rate=3e-4,
         )
     )
-    gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
+    clip_value: bool = True  # Clip value updates to clip_eps around the rollout value
     ent_coef: float = 0e-5
     vf_coef: float = 0.5
     anneal_ent: bool = False
+    # Target KL for Brax' adaptive learning rate: after each minibatch the learning rate
+    # is divided by 1.5 if KL > 2 desired_kl and multiplied by 1.5 if KL < desired_kl / 2.
+    # None keeps the learning rate fixed.
+    desired_kl: float | None = None
+    kl_lr_factor_bounds: tuple[float, float] = (1e-2, 10.0)  # Bounds on that factor
 
     sparsity_penalty: float | None = None
 
@@ -479,19 +477,36 @@ class Transition(NamedTuple):
     obs: jnp.ndarray
     hidden: jnp.ndarray
     info: jnp.ndarray
+    truncated: jnp.ndarray
     # state: jnp.ndarray
     env_state: brax.envs.State = None
     next_env_state: brax.envs.State = None
 
 
+def _truncation(env_state, done):
+    """Get the time-limit truncation flag, zeros if the env doesn't report it."""
+    return env_state.info.get("truncation", jnp.zeros_like(done))
+
+
 def calculate_gae(transitions, values, last_val, gamma=0.99, gae_lambda=0.95):
-    """Compute the generalized advantage estimates."""
+    """
+    Compute the generalized advantage estimates.
+
+    Notes
+    -----
+    Truncated steps get zero advantage, so their value target is the prediction itself,
+    as in Brax PPO. The next observation after an auto-reset is the reset one, so the
+    bootstrap value of a truncated episode isn't available.
+    """
 
     def _get_advantages(carry, _batch: tuple[Transition, jax.Array]):
         gae, next_value = carry
         _transition, _value = _batch
         next_done, reward = _transition.done, _transition.reward.squeeze()
-        delta = reward + gamma * next_value * (1 - next_done) - _value
+        next_done = next_done.astype(_value.dtype)
+        truncated = _transition.truncated.astype(_value.dtype)
+        terminal = next_done * (1 - truncated)
+        delta = (reward + gamma * next_value * (1 - terminal) - _value) * (1 - truncated)
         gae = delta + gamma * gae_lambda * (1 - next_done) * gae
         return (gae, _value), gae
 
@@ -503,6 +518,39 @@ def calculate_gae(transitions, values, last_val, gamma=0.99, gae_lambda=0.95):
         # unroll=rollout_horizon,
     )
     return advantages, advantages + transitions.value
+
+
+def adaptive_kl_lr_factor(opt_state, kl, desired_kl, min_factor=1e-2, max_factor=10.0):
+    """
+    Adapt the learning rate to a target KL, as Brax' ``adaptive_kl_learning_rate``.
+
+    Parameters
+    ----------
+    opt_state : tuple
+        State of ``optax.chain(tx, optax.inject_hyperparams(optax.scale)(step_size=1.0))``.
+    kl : jax.Array
+        KL estimate between the rollout policy and the current policy.
+    desired_kl : float
+        Target KL.
+    min_factor, max_factor : float
+        Bounds on the factor that scales the learning rate.
+
+    Returns
+    -------
+    opt_state : tuple
+        Optimizer state with the new factor.
+    factor : jax.Array
+        The new factor.
+    """
+    kl = jax.lax.stop_gradient(kl)
+    scale_state = opt_state[-1]
+    factor = scale_state.hyperparams["step_size"]
+    factor = jnp.where(kl > 2.0 * desired_kl, jnp.maximum(min_factor, factor / 1.5), factor)
+    factor = jnp.where(
+        (kl < desired_kl / 2.0) & (kl > 0.0), jnp.minimum(max_factor, factor * 1.5), factor
+    )
+    scale_state = scale_state._replace(hyperparams={**scale_state.hyperparams, "step_size": factor})
+    return (*opt_state[:-1], scale_state), factor
 
 
 def make_train(
@@ -533,6 +581,20 @@ def make_train(
             action_clip = (1 - 1e-4) * action_clip
 
     print_env_info(env_info)
+
+    if config.num_minibatches:
+        n_windows = config.env_params.batch_size * config.collect_steps // config.rollout_horizon
+        if config.collect_steps % config.rollout_horizon or n_windows % config.num_minibatches:
+            raise ValueError(
+                f"collect_steps={config.collect_steps} must be a multiple of rollout_horizon="
+                f"{config.rollout_horizon}, and the {n_windows} windows per rollout must split "
+                f"into num_minibatches={config.num_minibatches}."
+            )
+        if config.update_epochs > 32:
+            print(
+                f"WARNING: update_epochs={config.update_epochs} passes over each rollout. "
+                "It counts passes, not gradient steps, when num_minibatches is set."
+            )
 
     def train(key_main):
         """Train Actor and Critic.
@@ -599,8 +661,9 @@ def make_train(
             restored_cfg = normalize_legacy_optimizer_config(restored_cfg)
             if "ckpt_path" not in restored_cfg:
                 restored_cfg["ckpt_path"] = config.ckpt_path
-            config = PPOParams.from_dict(restored_cfg, drop_extra_fields=True)
+            config = type(config).from_dict(restored_cfg, drop_extra_fields=True)
 
+        resumed = network_params is not None
         if network_params is None:
             network_params = init_params
 
@@ -613,6 +676,15 @@ def make_train(
         if isinstance(optimizer_config, dict):
             optimizer_config = OptimizerConfig(**optimizer_config)
         tx = make_optimizer_for_model(config.model.lower(), optimizer_config)
+        if hasattr(network, "param_labels"):
+            # set_to_zero also keeps weight decay off frozen params
+            tx = optax.multi_transform(
+                {"train": tx, "frozen": optax.set_to_zero()},
+                network.param_labels(network_params),
+            )
+        if config.desired_kl:
+            # Scales the updates by a factor that adaptive_kl_lr_factor adjusts
+            tx = optax.chain(tx, optax.inject_hyperparams(optax.scale)(step_size=1.0))
         train_state = TrainState.create(
             apply_fn=network.apply,
             params=network_params,
@@ -630,15 +702,66 @@ def make_train(
             init_params, _rng, obsv.shape, method=network.initialize_carry
         )
 
-        # Set up running statistics
+        # Set up running statistics, see RLParams. Fixed within a rollout.
+        saved_stats = (restore_normalization(ckpt_path) if resumed else None) or {}
+        normalizer_state = {"obs": None, "reward": None}
         if config.normalize_obs:
-            normalizer_state = running_statistics.init_state(obsv[0])
-            normalize = running_statistics.normalize
-        else:
-            normalizer_state = None
+            normalizer_state["obs"] = running_statistics.init_state(obsv[0])
+        if config.normalize_reward or config.scale_reward:
+            # Statistics of the reward, or of the discounted return for scale_reward
+            normalizer_state["reward"] = running_statistics.init_state(env_state.reward[0])
+        for part, state in normalizer_state.items():
+            if state is not None and part in saved_stats:
+                # Resuming, so continue with the saved statistics
+                normalizer_state[part] = running_statistics.state_from_dict(state, saved_stats[part])
+        # Discounted return per env, as in RTRRL
+        normalizer_state["return_trace"] = jnp.ones_like(env_state.reward, dtype=jnp.float32)
 
-            def normalize(x, y):
-                return x  # noqa
+        def _process_reward(reward, _normalizer_state):
+            return process_reward(
+                reward, _normalizer_state["reward"], config.normalize_reward, config.scale_reward
+            )
+
+        def _policy_input(obs, prev_act, prev_rew, done, _normalizer_state):
+            """Normalize raw observations and append previous action and reward for meta-RL."""
+            x = obs
+            if config.normalize_obs:
+                x = running_statistics.normalize(x, _normalizer_state["obs"])
+            if obs_transform_fn is not None:
+                x = obs_transform_fn(x)
+            if config.meta_rl:
+                prev_act = jnp.where(done[..., None].astype(bool), 0.0, prev_act)
+                prev_rew = _process_reward(prev_rew, _normalizer_state)
+                x = jnp.concatenate(
+                    [x, prev_act, prev_rew.reshape((*x.shape[:-1], 1))], axis=-1
+                )
+            return x
+
+        def _update_reward_statistics(_normalizer_state, rewards, dones):
+            """Update the reward statistics with a rollout of shape (T, B)."""
+            reward_rms = _normalizer_state["reward"]
+            return_trace = _normalizer_state["return_trace"]
+            if config.normalize_reward:
+                reward_rms = running_statistics.update(reward_rms, rewards)
+            if config.scale_reward:
+
+                def _trace_step(trace, step):
+                    _reward, _done = step
+                    not_done = 1 - _done.reshape(trace.shape).astype(trace.dtype)
+                    trace = config.gamma * not_done * trace + _reward.reshape(trace.shape)
+                    return trace, trace
+
+                return_trace, traces = jax.lax.scan(_trace_step, return_trace, (rewards, dones))
+                reward_rms = running_statistics.update(reward_rms, traces)
+            return {**_normalizer_state, "reward": reward_rms, "return_trace": return_trace}
+
+        def _env_action(action):
+            """Map a policy sample to the action sent to the env."""
+            if act_transform_fn is not None:
+                action = act_transform_fn(action)
+            if env_info["act_clip"]:
+                action = jnp.clip(action, *action_clip)
+            return action
 
         # Make Buffer
         buffer = fbx.make_trajectory_buffer(
@@ -667,10 +790,6 @@ def make_train(
 
             print("Evaluating with key:", rng_init)
             env_state = eval_env.reset(rng_init)
-            # Normalize observations
-            env_state = env_state.replace(
-                obs=normalize(env_state.obs, _normalizer_state)
-            )  # TODO: don't write normalized obs back to env_state, only use for policy input
             runner_state = (
                 env_state,
                 jnp.zeros((eval_env.batch_size, env.action_size)),
@@ -689,18 +808,13 @@ def make_train(
                 rng, _rng = jax.random.split(rng)
 
                 # SELECT ACTION
-                x = _env_state.obs[None, :]
-                if obs_transform_fn is not None:
-                    x = obs_transform_fn(x)
-                if config.meta_rl:
-                    x = jnp.concatenate(
-                        [
-                            x,
-                            last_act[None],
-                            _env_state.reward.reshape((1, eval_env.batch_size, -1)),
-                        ],
-                        axis=-1,
-                    )
+                x = _policy_input(
+                    _env_state.obs[None],
+                    last_act[None],
+                    _env_state.reward[None],
+                    _env_state.done[None],
+                    _normalizer_state,
+                )
                 ac_in = (x, _env_state.done[None, :])
                 next_hstate, pi, value = network.apply(
                     params, prev_hstate, ac_in, rngs={"default": _rng}
@@ -709,11 +823,8 @@ def make_train(
                     action = pi.mode()
                 else:
                     action = pi.sample(seed=_rng)
-                if act_transform_fn is not None:
-                    action = act_transform_fn(action)
-                if env_info["act_clip"]:
-                    action = jnp.clip(action, *action_clip)
                 log_prob = pi.log_prob(action)
+                action = _env_action(action)
                 value, action, log_prob = (
                     value.squeeze(0),
                     action.squeeze(0),
@@ -739,6 +850,7 @@ def make_train(
                     # next_obs= # next_env_state.obs,
                     hidden=prev_hstate,
                     info=_env_state.info,
+                    truncated=_truncation(next_env_state, next_env_state.done),
                     # state=_env_state.pipeline_state,
                 )
 
@@ -786,40 +898,31 @@ def make_train(
                 rng, _rng = jax.random.split(rng)
 
                 # SELECT ACTION
-                x = normalize(env_state.obs, _normalizer_state)
-                if obs_transform_fn is not None:
-                    x = obs_transform_fn(x)
-                if config.meta_rl:
-                    x = jnp.concatenate(
-                        [x, last_act, env_state.reward.reshape((env.batch_size, 1))],
-                        axis=-1,
-                    )
+                x = _policy_input(
+                    env_state.obs, last_act, env_state.reward, env_state.done, _normalizer_state
+                )
                 ac_in = (x[None], env_state.done[None, :])
                 next_hstate, pi, value = network.apply(
                     train_state.params, prev_hstate, ac_in, rngs={"default": _rng}
                 )
-                action = pi.sample(seed=_rng)
-                if act_transform_fn is not None:
-                    action = act_transform_fn(action)
-                if env_info["act_clip"]:
-                    action = jnp.clip(action, *action_clip)
-                log_prob = pi.log_prob(action)
-                value, action, log_prob = (
+                # Store the raw sample so the loss sees the same log-prob
+                raw_action = pi.sample(seed=_rng)
+                log_prob = pi.log_prob(raw_action)
+                action = _env_action(raw_action)
+                value, raw_action, action, log_prob = (
                     value.squeeze(0),
+                    raw_action.squeeze(0),
                     action.squeeze(0),
                     log_prob.squeeze(0),
                 )
 
                 # STEP ENV
                 next_env_state = env.step(env_state, action)
-                next_env_state = next_env_state.replace(
-                    obs=normalize(next_env_state.obs, _normalizer_state)
-                )
 
                 transition = Transition(
                     prev_done=env_state.done,
                     done=next_env_state.done,
-                    action=action,
+                    action=raw_action,
                     prev_action=last_act,
                     value=value,
                     reward=next_env_state.reward,
@@ -829,6 +932,7 @@ def make_train(
                     # next_obs= # next_env_state.obs,
                     hidden=prev_hstate,
                     info=env_state.info,
+                    truncated=_truncation(next_env_state, next_env_state.done),
                     # state=env_state.pipeline_state,
                 )
 
@@ -861,24 +965,19 @@ def make_train(
                 runner_state
             )
 
-            # UPDATE NORMALIZER
-            if config.normalize_obs:
-                _normalizer_state = running_statistics.update(
-                    _normalizer_state, traj_batch.obs
-                )
-
             # CALCULATE ADVANTAGES
             # Compute the last value
-            x = normalize(env_state.obs, _normalizer_state)
-            if config.meta_rl:
-                x = jnp.concatenate([x, re_action, env_state.reward], axis=-1)
+            x = _policy_input(
+                env_state.obs, re_action, env_state.reward, env_state.done, _normalizer_state
+            )
             ac_in = (x[None], env_state.done[None, :])
             _, _, _last_val = network.apply(
                 train_state.params, hstate, ac_in, rngs={"default": rng}
             )
 
+            # Learn from the processed reward, log the raw one
             gae, val = calculate_gae(
-                traj_batch,
+                traj_batch._replace(reward=_process_reward(traj_batch.reward, _normalizer_state)),
                 traj_batch.value,
                 _last_val[0],
                 config.gamma,
@@ -889,9 +988,10 @@ def make_train(
             batch_major = jax.tree_util.tree_map(
                 lambda x: jnp.swapaxes(x, 0, 1), (traj_batch, gae, val)
             )
-            # Add to buffer
-            buffer_state = buffer.init(jax.tree.map(lambda x: x[0][0], batch_major))
-            buffer_state = buffer.add(buffer_state, batch_major)
+            if not config.num_minibatches:
+                # Add to buffer
+                buffer_state = buffer.init(jax.tree.map(lambda x: x[0][0], batch_major))
+                buffer_state = buffer.add(buffer_state, batch_major)
 
             # UPDATE NETWORK
             def _update_epoch(update_state, unused):
@@ -907,16 +1007,13 @@ def make_train(
                             lambda a: a[0], transition.hidden
                         )  # T=0, B, H
                         # RERUN NETWORK
-                        x = normalize(transition.obs, _normalizer_state)
-                        if config.meta_rl:
-                            x = jnp.concatenate(
-                                [
-                                    x,
-                                    transition.prev_action,
-                                    transition.prev_reward.reshape((*x.shape[:2], 1)),
-                                ],
-                                axis=-1,
-                            )
+                        x = _policy_input(
+                            transition.obs,
+                            transition.prev_action,
+                            transition.prev_reward,
+                            transition.prev_done,
+                            _normalizer_state,
+                        )
                         _, pi, v_hat = network.apply(
                             params,
                             _init_hstate,
@@ -926,22 +1023,24 @@ def make_train(
                         log_prob = pi.log_prob(transition.action)
 
                         # CALCULATE VALUE LOSS
-                        value_pred_clipped = transition.value + (
-                            v_hat - transition.value
-                        ).clip(-config.clip_eps, config.clip_eps)
                         value_losses = jnp.square(_val - v_hat)
-                        value_losses_clipped = jnp.square(_val - value_pred_clipped)
-                        value_loss = (
-                            0.5 * jnp.maximum(value_losses, value_losses_clipped).mean()
-                        )
+                        if config.clip_value:
+                            value_pred_clipped = transition.value + (
+                                v_hat - transition.value
+                            ).clip(-config.clip_eps, config.clip_eps)
+                            value_losses_clipped = jnp.square(_val - value_pred_clipped)
+                            value_losses = jnp.maximum(value_losses, value_losses_clipped)
+                        value_loss = 0.5 * value_losses.mean()
 
                         # CALCULATE ACTOR LOSS
                         diff = log_prob - transition.log_prob
-                        if not env_info["discrete"]:
-                            diff = diff.mean(axis=-1)
+                        if diff.ndim > transition.done.ndim:
+                            # Joint log-prob of independent action dims
+                            diff = diff.sum(axis=-1)
                         # diff = jnp.clip(diff, max=10)  # HACK avoids some NaNs!
                         ratio = jnp.exp(diff)
-                        _gae = (_gae - _gae.mean()) / (_gae.std() + 1e-8)
+                        if config.normalize_gae:
+                            _gae = (_gae - _gae.mean()) / (_gae.std() + 1e-8)
                         _gae = _gae.reshape(*ratio.shape)
                         loss_actor1 = ratio * _gae
                         loss_actor2 = (
@@ -955,19 +1054,30 @@ def make_train(
                         loss_actor = -jnp.minimum(loss_actor1, loss_actor2).mean()
                         total_loss = loss_actor + config.vf_coef * value_loss
 
-                        if hasattr(pi, "distribution"):
-                            entropy = pi.distribution.entropy().mean()
-                        else:
-                            entropy = pi.entropy().mean()
+                        try:
+                            entropy = pi.entropy()
+                        except NotImplementedError:
+                            # Transformed dists with non-constant Jacobian
+                            entropy = pi.distribution.entropy()
+                        if entropy.ndim > transition.done.ndim:
+                            # Joint entropy of independent action dims
+                            entropy = entropy.sum(axis=-1)
+                        entropy = entropy.mean()
                         if config.ent_coef:
                             total_loss -= entropy_schedule(epoch) * entropy
 
+                        # KL(pi_old || pi_new) estimate, always >= 0 (Schulman's k3)
+                        approx_kl = ((ratio - 1.0) - diff).mean()
                         loss_info = {
+                            "approx_kl": approx_kl,
                             "value_loss": value_loss,
                             "loss_actor": loss_actor,
                             "entropy": entropy,
                             "gae": _gae,
                             "log_prob_diff": diff,
+                            "value_clip_frac": (
+                                jnp.abs(v_hat - transition.value) > config.clip_eps
+                            ).mean(),
                         }
                         if config.sparsity_penalty:
                             from jax_rtrl.models.regularization import (
@@ -988,30 +1098,67 @@ def make_train(
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
                     (total_loss, loss_info), grads = grad_fn(train_state.params)
+                    if config.desired_kl:
+                        opt_state, lr_factor = adaptive_kl_lr_factor(
+                            train_state.opt_state,
+                            loss_info["approx_kl"],
+                            config.desired_kl,
+                            *config.kl_lr_factor_bounds,
+                        )
+                        train_state = train_state.replace(opt_state=opt_state)
+                        loss_info["lr_factor"] = lr_factor
                     train_state = train_state.apply_gradients(grads=grads)
                     return train_state, loss_info
 
                 rng, _rng = jax.random.split(rng)
-                minibatch = buffer.sample(buffer_state, _rng)
-                experience = jax.tree_util.tree_map(
-                    lambda x: jnp.swapaxes(x, 0, 1), minibatch.experience
-                )
-
-                # batch_indices = jrandom.choice(
-                #     _rng, config.env_params.batch_size, (config.train_batch_size,), replace=False
-                # )
-                # experience = jax.tree.map(lambda x: x[batch_indices], batch_major)
-
-                # Swap axes back to time major
-                # experience = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), experience)
-
-                train_state, loss_info = _update_minbatch(train_state, experience)
+                if config.num_minibatches:
+                    # One pass over all windows in shuffled minibatches, as in Brax PPO
+                    perm = jax.random.permutation(_rng, n_windows)
+                    minibatches = jax.tree.map(
+                        lambda x: x[perm].reshape(
+                            config.num_minibatches, -1, *x.shape[1:]
+                        ),
+                        windows,
+                    )
+                    # Time major within each minibatch: (M, T, B, ...)
+                    minibatches = jax.tree.map(
+                        lambda x: jnp.swapaxes(x, 1, 2), minibatches
+                    )
+                    train_state, loss_info = jax.lax.scan(
+                        _update_minbatch, train_state, minibatches
+                    )
+                else:
+                    minibatch = buffer.sample(buffer_state, _rng)
+                    experience = jax.tree_util.tree_map(
+                        lambda x: jnp.swapaxes(x, 0, 1), minibatch.experience
+                    )
+                    train_state, loss_info = _update_minbatch(train_state, experience)
                 update_state = (train_state, rng)
                 return update_state, loss_info
+
+            if config.num_minibatches:
+                # Cut the batch major rollout (B, T, ...) into windows (B * T / H, H, ...)
+                windows = jax.tree.map(
+                    lambda x: x.reshape(
+                        -1, config.rollout_horizon, *x.shape[2:]
+                    ),
+                    batch_major,
+                )
+                n_windows = jax.tree.leaves(windows)[0].shape[0]
 
             update_state = (train_state, rng)
             update_state, loss_info = jax.lax.scan(
                 _update_epoch, update_state, np.arange(config.update_epochs)
+            )
+
+            # UPDATE NORMALIZER after the loss, which must see the rollout's statistics
+            if config.normalize_obs:
+                _normalizer_state = {
+                    **_normalizer_state,
+                    "obs": running_statistics.update(_normalizer_state["obs"], traj_batch.obs),
+                }
+            _normalizer_state = _update_reward_statistics(
+                _normalizer_state, traj_batch.reward, traj_batch.done
             )
             runner_state = (
                 update_state[0],
@@ -1052,6 +1199,8 @@ def make_train(
         # Get initial reward
         initial_eval_reward, _traj = eval_model(runner_state[0].params, runner_state[2])
         best_eval_reward = -np.inf
+        eval_reward = initial_eval_reward
+        best_params, best_normalizer = runner_state[0].params, runner_state[2]
         steps_since_best = 0
         logger["initial_eval"] = initial_eval_reward
         print(f"Initial eval reward: {initial_eval_reward:.2f}")
@@ -1097,11 +1246,14 @@ def make_train(
                             "best_eval_reward"
                         ] = float(eval_reward)
                         trajectories = _traj
-                        best_params = runner_state[0].params
+                        best_params, best_normalizer = runner_state[0].params, runner_state[2]
                     else:
                         steps_since_best += 1
                     log_steps = (
-                        (i + 1) * config.collect_steps * config.env_params.batch_size
+                        (i + 1)
+                        * config.update_steps
+                        * config.collect_steps
+                        * config.env_params.batch_size
                     )
 
                     logger.log(loggables, step=log_steps)
@@ -1162,6 +1314,14 @@ def make_train(
             # Save the best model
             if config.save_model:
                 save_model(best_params)
+                save_normalization(
+                    ckpt_path,
+                    {
+                        part: running_statistics.state_to_dict(best_normalizer[part])
+                        for part in ("obs", "reward")
+                        if best_normalizer[part] is not None
+                    },
+                )
                 logger.log_model("best_model", ckpt_path)
                 print("Uploaded best model to wandb.")
             if config.record_best_eval_episode and trajectories is not None:
@@ -1176,7 +1336,6 @@ def make_train(
                         "reward": t.reward,
                         "done": t.done,
                         **t.info,
-                        **t.state,
                     }
 
                 out_dir = f"data/{config.env_params.env_name}"
@@ -1193,8 +1352,7 @@ def make_train(
                     **_prep_ep(trajectories),
                 )
 
-                _prep_ep(trajectories)
-                env_params = getattr(env, "params")
+                env_params = getattr(env, "params", None)
                 if env_params:
                     with open(
                         f"{out_dir}/ppo_env_params_{str(config.seed)}.pkl", "wb"
@@ -1257,8 +1415,6 @@ def train_and_eval(
         return logger["best_eval_reward"]
     except Exception as e:
         raise e
-    finally:
-        logger.finalize()
 
 
 if __name__ == "__main__":

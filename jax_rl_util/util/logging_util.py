@@ -3,20 +3,17 @@
 import collections
 import contextlib
 import os
-import time
 import traceback
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from operator import attrgetter
-from pprint import pprint
 from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
-import pandas as pd
 import simple_parsing
 from jax.tree_util import tree_reduce
 from matplotlib import pyplot as plt
@@ -29,7 +26,7 @@ class LoggableConfig(simple_parsing.Serializable, decode_into_subclasses=True):
     """Base class for loggable configuration dataclasses."""
 
     logging: Literal["wandb", "aim", None] = None
-    repo: str | None = None
+    repo: str | None = None  # FIXME: misnomer! this is the wandb entity, not the repo
     project_name: str | None = None
     debug: bool | int = False
     log_code: bool = False
@@ -119,6 +116,7 @@ class DummyLogger(dict, object):
             if step is not None
             else os.path.join(self.run_artifacts_dir, f"{name}.png")
         )
+        os.makedirs(out_file.rsplit("/", 1)[0], exist_ok=True)
         plt.savefig(out_file)
         plt.close()
         print(f"DummyLogger: Saved image to {out_file}")
@@ -193,7 +191,7 @@ def update_nested_dict(d: dict, u: dict | None, path="", strict=True):
     for k, v in u.items():
         if isinstance(v, collections.abc.Mapping):
             d[k] = update_nested_dict(
-                d.get(k, {}), v, path + "." + str(k) if path else str(k), strict
+                d.get(k) or {}, v, path + "." + str(k) if path else str(k), strict
             )
         else:
             if strict:
@@ -547,6 +545,43 @@ class WandbLogger(DummyLogger):
         )
 
 
+class NamespacedLogger:
+    """Log one leg into a shared run under `prefix/`, on its own step axis.
+
+    Metrics, summary keys and params all go under `prefix`, so they don't
+    collide with the training leg's. Steps restart at 0 as ``prefix/step``,
+    which wandb's charts use as their x-axis, since the run's own step only
+    moves forward. Everything else passes through to `logger`.
+    """
+
+    def __init__(self, logger, prefix: str):
+        self._logger = logger
+        self._prefix = prefix
+        if isinstance(logger, WandbLogger):
+            logger.run.define_metric(f"{prefix}/step")
+            logger.run.define_metric(f"{prefix}/*", step_metric=f"{prefix}/step")
+
+    def __getattr__(self, name):
+        return getattr(self._logger, name)
+
+    def log(self, metrics: dict, step=None, **kwargs):
+        """Log `metrics` under the prefix, with `step` as ``prefix/step``."""
+        metrics = {f"{self._prefix}/{k}": v for k, v in metrics.items()}
+        if step is not None:
+            metrics[f"{self._prefix}/step"] = step
+        self._logger.log(metrics, **kwargs)
+
+    def log_params(self, params_dict: dict):
+        """Log `params_dict` nested under the prefix."""
+        self._logger.log_params({self._prefix: params_dict})
+
+    def __setitem__(self, key, value):
+        self._logger[f"{self._prefix}/{key}"] = value
+
+    def __getitem__(self, key):
+        return self._logger[f"{self._prefix}/{key}"]
+
+
 class ExceptionPrinter(contextlib.AbstractContextManager):
     """Hacky way to print exceptions in wandb agent."""
 
@@ -686,270 +721,3 @@ def deep_replace(obj, /, **kwargs):
             k = prefix
         obj = replace(obj, **{k: v})
     return obj
-
-
-# wandb Sweep related
-
-
-def count_combinations(config):
-    """Recursively counts the number of combinations in a nested sweep config."""
-    if isinstance(config, dict):
-        total = 1
-        for key, value in config.items():
-            total *= count_combinations(value)
-        return total
-    elif isinstance(config, list):
-        return len(config)
-    else:
-        return 1
-
-
-def extract_keys_with_values(d, parent_key=""):
-    """Recursively extract keys with 'values' from sweep configuration."""
-    result = {}
-    for k, v in d.items():
-        key_path = f"{parent_key}.{k}" if parent_key else k
-        if isinstance(v, dict):
-            if "values" in v:
-                result[key_path] = v["values"]
-            elif "distribution" in v:
-                result[key_path] = (
-                    v["distribution"]
-                    + " ["
-                    + str(v.get("min", ""))
-                    + ", "
-                    + str(v.get("max", ""))
-                    + "]"
-                )
-            else:
-                # Recurse into nested dict
-                result.update(extract_keys_with_values(v, key_path))
-    return result
-
-
-def create_sweep_interactively(
-    sweep_config,
-    project=None,
-    config_repo_dir=None,
-    based_on_sweep=None,
-    entity=WANDB_ENTITY,
-    **kwargs,
-):
-    """Create a wandb sweep with the given config.
-
-    Will ask for confirmation and sweep name interactively.
-    For more info on the config format, see wandb documentation.
-
-    Parameters
-    ----------
-    sweep_config : dict
-        Wandb sweep configuration dictionary.
-    project : str, optional
-        Wandb project name, by default None
-    config_repo_dir : Path | str, optional
-        Directory that contains the config files.
-        If provided and the directory is a git repository and has no uncommited changes,
-        the current commit hash will be added to the sweep name and a git tag will be created.
-
-    Returns
-    -------
-    str
-        Sweep ID
-    """
-    import wandb
-
-    pprint(sweep_config)
-    # Estimate number of runs and upload to wandb
-    est_runs = count_combinations(sweep_config["parameters"])
-    print("Entity:", entity)
-    print("Project:", project)
-    print("Est. runs:", est_runs)
-    name = input(f'Enter custom sweep name ("{sweep_config.get("name", "")}"):  ')
-
-    if config_repo_dir is not None:
-        # Check if the directory is a git repository and has no uncommited changes
-        git_status = (
-            os.popen(f"git -C {config_repo_dir} status --porcelain").read().strip()
-        )
-        if git_status:
-            print(
-                f"Git repository at {os.path.abspath(config_repo_dir)} has uncommited changes.\n"
-                + "                 Please commit or stash them before creating a sweep."
-            )
-            input("Press Enter to continue anyway, or Ctrl+C to abort.")
-        # Get the current commit hash and add it to the sweep name
-        git_hash = (
-            os.popen(f"git -C {config_repo_dir} rev-parse --short HEAD").read().strip()
-        )
-        print(f"Git hash for sweep: {git_hash}")
-
-    if name:
-        sweep_config["name"] = name
-    else:
-        name = sweep_config.get("name")
-
-    if config_repo_dir and "name" not in sweep_config:
-        sweep_config["name"] = git_hash
-
-    # Create the sweep
-    sweep_id = wandb.sweep(sweep_config, project=project, entity=entity, **kwargs)
-
-    os.makedirs("logs/sweeps", exist_ok=True)
-    with open(f"logs/sweeps/{name}.txt", "w") as f:
-        print("---", file=f)
-        print("## Sweep " + name + " (" + sweep_id + ")", file=f)
-        print(
-            "Created at: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-            file=f,
-        )
-        print("Est. runs:", est_runs, file=f)
-        print("", file=f)
-        print("> ID:   " + sweep_id, file=f)
-        print("", file=f)
-        print("**Description**", file=f)
-        for k, v in extract_keys_with_values(sweep_config["parameters"]).items():
-            print(f"- {k}: {', '.join(map(str, v))}", file=f)
-        print("", file=f)
-        if config_repo_dir is not None:
-            # Create a git tag for the sweep
-            os.system(f'git -C {config_repo_dir} tag "sweep-{name.replace(" ", "-")}"')
-            print("Git hash:", git_hash, file=f)
-        if based_on_sweep is not None:
-            print("Based on sweep:", based_on_sweep, file=f)
-        print(
-            "URL: https://wandb.ai/" + entity + "/" + project + "/sweeps/" + sweep_id,
-            file=f,
-        )
-
-    return sweep_id
-
-
-def update_sweep_dict(d, u):
-    """Update nested dict d with values from nested dict u.
-
-    Also makes sure that only either a key 'value' or 'values' is present in the dict but not both.
-
-    Parameters
-    ----------
-    d : dict
-        Base dict
-    u : dict
-        Updates
-
-    Returns
-    -------
-    dict
-        d with values overwritten by u
-    """
-    for k, v in u.items():
-        if isinstance(v, collections.abc.Mapping):
-            d[k] = update_sweep_dict(d.get(k, {}), v)
-        else:
-            d[k] = v
-        if k in ["value", "values"]:
-            old = ["value", "values"]
-            old.remove(k)
-            old = old[0]
-            if old in d and len(d.keys()) == 2:
-                print("Removing", old, "from", d)
-                del d[old]
-    return d
-
-
-def get_all_models_for_sweep(sweep_path, filter_fn: Callable | None = None):
-    """Get all models for a sweep.
-
-    Parameters
-    ----------
-    sweep_path : str
-        Path to the sweep in the format "user/project/sweep_id".
-    filter_fn : Callable | None, optional
-        Function to filter runs. Should take a run object and return True if the run should be included.
-
-    Returns
-    -------
-    list
-        List of model paths for all runs in the sweep.
-    """
-    import tqdm
-    import wandb
-
-    models = []
-    for run in tqdm.tqdm(wandb.Api().sweep(sweep_path).runs):
-        artifacts = [r for r in run.logged_artifacts() if r.type == "model"]
-        if len(artifacts) == 0:
-            print(f"Run {run.name} has no model artifacts, skipping.")
-            continue
-        if filter_fn and not filter_fn(run):
-            continue
-        models.append(artifacts[-1].source_qualified_name)
-    return models
-
-
-def get_representative_models_for_sweep(
-    sweep_path,
-    select="best",
-    group_keys: str | list[str] = "model_name",
-    metric_key="eval_reward",
-    filter_fn: Callable | None = None,
-):
-    """Get representative models for a sweep grouped by the given key.
-
-    Parameters
-    ----------
-    sweep_path : str
-        Path to the sweep in the format "user/project/sweep_id".
-    select : str, optional
-        How to select the representative model for each group.
-        Options are "best", "worst", "median". By default "best".
-    group_keys : str | list[str], optional
-        Key(s) to group by. By default "model_name".
-    metric_key : str, optional
-        Key to use for selecting the representative model. By default "eval_reward".
-    filter_fn : Callable | None, optional
-        Function to filter runs. Should take a run object and return True if the run should be included.
-
-    Returns
-    -------
-    list
-        List of model paths for the representative models.
-    """
-    models = {}
-    import tqdm
-    import wandb
-
-    for run in tqdm.tqdm(wandb.Api().sweep(sweep_path).runs):
-        artifacts = [r for r in run.logged_artifacts() if r.type == "model"]
-        if len(artifacts) == 0:
-            print(f"Run {run.name} has no model artifacts, skipping.")
-            continue
-        if filter_fn and not filter_fn(run):
-            continue
-        _cfg = run.load_full_data()["config"]
-        if isinstance(group_keys, str):
-            group_keys = [group_keys]
-        values = [_cfg["policy_config"].get(key) for key in group_keys]
-        metric = run.summary[metric_key]
-        if tuple(values) not in models:
-            models[tuple(values)] = pd.DataFrame(columns=[metric_key, "model_path"])
-
-        models[tuple(values)].loc[len(models[tuple(values)])] = {
-            metric_key: metric,
-            "model_path": artifacts[-1].source_qualified_name,
-        }
-
-    for value in models:
-        if select == "worst":
-            idx = models[value][metric_key].idxmin()
-        elif select == "best":
-            idx = models[value][metric_key].idxmax()
-        elif select == "median":
-            idx = (
-                models[value][metric_key]
-                .sub(models[value][metric_key].median())
-                .abs()
-                .idxmin()
-            )
-        models[value] = models[value].iloc[[idx]]
-
-    return [models[value].iloc[0]["model_path"] for value in models]
