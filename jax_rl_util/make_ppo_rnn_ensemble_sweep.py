@@ -61,7 +61,9 @@ MAIN = Space(
         "log_code": fixed(False),
         "save_model": fixed(False),
         # Environment
-        "env_params.env_name": grid("hopper", "halfcheetah", "ant", "humanoid", "walker2d"),
+        "env_params.env_name": grid(
+            "hopper", "halfcheetah", "ant", "humanoid", "walker2d"
+        ),
         "env_params.batch_size": fixed(32),
         "env_params.max_ep_length": fixed(1000),
         "env_params.obs_mask": fixed(None),
@@ -185,6 +187,7 @@ def main(space: str = "main", program: str = __file__):
             name=SWEEP_NAMES[space],
         ),
         PPOEnsembleParams(repo=ENTITY),
+        gpu=True,
     )
 
 

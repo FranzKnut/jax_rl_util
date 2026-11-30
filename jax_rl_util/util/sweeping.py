@@ -558,6 +558,7 @@ def create_sweep(
     based_on_sweep: str | None = None,
     print_agent_command: bool = True,
     num_runs: int | None = None,
+    gpu: bool | None = None,
 ) -> str:
     """Print or create a sweep, as chosen by the `SweepConfig` command line options.
 
@@ -584,6 +585,8 @@ def create_sweep(
         See `create_sweep_interactively`.
     num_runs : int, optional
         See `create_sweep_interactively`.
+    gpu : bool, optional
+        Whether to use a GPU for the sweep.
 
     Returns
     -------

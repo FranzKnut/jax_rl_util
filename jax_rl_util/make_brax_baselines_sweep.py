@@ -83,4 +83,5 @@ if __name__ == "__main__":
                 goal="maximize",
             ),
             BraxBaselineConfig(repo="tuwien_roboracer"),
+            gpu=True,
         )
