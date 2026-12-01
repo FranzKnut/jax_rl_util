@@ -454,16 +454,20 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
         config.env_config, model_filename, steps=config.eval_steps
     )
     print(f"average reward: {avg_reward}")
+    # Log before rendering, so a render failure can't lose the result
+    logger["eval_reward"] = avg_reward
     if config.render and not DEBUG:
         print("Rendering...")
-        frames = render_frames(env, states, start_idx=0, end_idx=200)
-        logger.log_video(
-            "env/video",
-            np.array(frames),
-            fps=30,
-            caption=f"Reward: {avg_reward.mean():.2f}",
-        )
-    logger["eval_reward"] = avg_reward
+        frames = np.array(render_frames(env, states, start_idx=0, end_idx=200))
+        if frames.ndim == 4:
+            logger.log_video(
+                "env/video",
+                frames,
+                fps=30,
+                caption=f"Reward: {avg_reward.mean():.2f}",
+            )
+        else:
+            print(f"Skipping video, got frames of shape {frames.shape}")
 
 
 if __name__ == "__main__" and TRAIN:

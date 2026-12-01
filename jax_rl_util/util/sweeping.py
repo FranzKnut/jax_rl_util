@@ -522,7 +522,10 @@ def create_sweep_interactively(
         print(launch)
     with open(f"sweeps/{name}.md", "w") as f:
         f.write("\n".join(lines) + "\n")
-
+    start_agents = input(f"Start agents for sweep {sweep_path} now? (y/n): ")
+    if start_agents.lower() == "y":
+        print("Starting agents...")
+        os.system(launch)
     return sweep_path, est_runs
 
 
