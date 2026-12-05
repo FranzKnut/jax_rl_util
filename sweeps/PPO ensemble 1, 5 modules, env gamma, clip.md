@@ -1,8 +1,8 @@
-## Sweep PPO ensemble 1, 5 modules, env gamma, clip (rkszs5bs)
-Created at: 2026-11-28 02:26:40
+## Sweep PPO ensemble 1, 5 modules, env gamma, clip (mfvpmj0i)
+Created at: 2026-12-05 17:33:01
 Est. runs: 60
 
-> ID:   rkszs5bs
+> ID:   mfvpmj0i
 
 **Description**
 - seed: 1, 2
@@ -13,6 +13,6 @@ Est. runs: 60
 
 ---
 
-Git hash: c924ed7
-URL: https://wandb.ai/tuwien_roboracer/ppo_rnn_ensemble/sweeps/rkszs5bs
-Launch: ./launch_batch_slurm.sh "wandb agent tuwien_roboracer/ppo_rnn_ensemble/rkszs5bs" 60
+Git hash: 3b0e6b7
+URL: https://wandb.ai/tuwien_roboracer/ppo_rnn_ensemble/sweeps/mfvpmj0i
+Launch: ./launch_batch_slurm.sh "wandb agent tuwien_roboracer/ppo_rnn_ensemble/mfvpmj0i" 60 --gpu

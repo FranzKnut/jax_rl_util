@@ -38,6 +38,7 @@ class SweepConfig:
     project: str | None = None  # overrides the project given by the script
     entity: str | None = None  # overrides the entity given by the script
     dry_run: bool = False  # print the config without creating the sweep
+    sweep_dir: str | None = None  # folder for the sweep's .md; overrides the script's
 
 
 # Building sweep configs
@@ -419,11 +420,12 @@ def create_sweep_interactively(
     print_agent_command: bool = True,
     num_runs: int | None = None,
     gpu: bool | None = None,
+    sweep_dir: str = "sweeps",
     **kwargs,
 ) -> str:
     """Create a wandb sweep, asking for confirmation and a sweep name.
 
-    A description of the sweep is written to ``sweeps/<name>.md``.
+    A description of the sweep is written to ``<sweep_dir>/<name>.md``.
     For more info on the config format, see the wandb documentation.
 
     Parameters
@@ -450,6 +452,8 @@ def create_sweep_interactively(
     gpu : bool, optional
         Whether the sweep runs on GPU or CPU nodes. If not given, the user is
         asked to confirm.
+    sweep_dir : str, optional
+        Folder for the sweep's description, created if missing.
     **kwargs
         Passed on to `wandb.sweep`.
 
@@ -493,7 +497,7 @@ def create_sweep_interactively(
     sweep_id = wandb.sweep(sweep_config, project=project, entity=entity, **kwargs)
     sweep_path = f"{entity}/{project}/{sweep_id}"
 
-    os.makedirs("sweeps", exist_ok=True)
+    os.makedirs(sweep_dir, exist_ok=True)
     lines = [
         f"## Sweep {name} ({sweep_id})",
         "Created at: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
@@ -520,7 +524,7 @@ def create_sweep_interactively(
         lines.append(f"Launch: {launch}")
         print(f"Created sweep {sweep_path}. Start an agent with:")
         print(launch)
-    with open(f"sweeps/{name}.md", "w") as f:
+    with open(os.path.join(sweep_dir, f"{name}.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     start_agents = input(f"Start agents for sweep {sweep_path} now? (y/n): ")
     if start_agents.lower() == "y":
@@ -562,6 +566,7 @@ def create_sweep(
     print_agent_command: bool = True,
     num_runs: int | None = None,
     gpu: bool | None = None,
+    sweep_dir: str = "sweeps",
 ) -> str:
     """Print or create a sweep, as chosen by the `SweepConfig` command line options.
 
@@ -590,6 +595,8 @@ def create_sweep(
         See `create_sweep_interactively`.
     gpu : bool, optional
         Whether to use a GPU for the sweep.
+    sweep_dir : str, optional
+        Folder for the sweep's description; ``--sweep_dir`` overrides it.
 
     Returns
     -------
@@ -611,6 +618,7 @@ def create_sweep(
         entity=entity,
         print_agent_command=print_agent_command,
         num_runs=num_runs,
+        sweep_dir=options.sweep_dir or sweep_dir,
     )
     return sweep_path
 

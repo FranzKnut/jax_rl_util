@@ -59,7 +59,7 @@ MAIN = Space(
         "patience": fixed(0),  # No early stopping, every run gets the full budget
         # Logging
         "log_code": fixed(False),
-        "save_model": fixed(False),
+        "save_model": fixed(True),
         # Environment
         "env_params.env_name": grid(
             "hopper", "halfcheetah", "ant", "humanoid", "walker2d"

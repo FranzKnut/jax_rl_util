@@ -10,6 +10,9 @@ packages    = [{ include = "jax_rl_util" }]
 python    = ">3.11,<4.0"
 gymnasium = "^1.0.0"
 brax      = "^0.14.2"
+# mujoco 4.1 removed MjModel.geom_solmix, which brax 0.14.2's mjcf.validate_model reads
+mujoco     = "<4.1"
+mujoco-mjx = "<4.1"
 flashbax  = "^0.1.0"
 gymnax    = "^0.0.8"
 popjym    = { git = "https://github.com/EdanToledo/popjym.git", branch = "main" }

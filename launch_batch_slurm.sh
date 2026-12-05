@@ -54,7 +54,7 @@ case "$server" in
         scheduler="slurm"
         activate="echo"
         job_setup=""
-        sbatch_args="--time=3:00:00"
+        sbatch_args="--time=10:00:00"
         cpu_args="--partition=zen3_0512 --qos=zen3_0512 --ntasks=10 --mem=32G"
         gpu_args="--partition=zen2_0256_a40x2 --qos=zen2_0256_a40x2 --gres=gpu:1"
         ;;
@@ -78,6 +78,13 @@ else
     # CPU nodes: skip the CUDA plugin, which breaks when it doesn't match the jax version
     job_setup="${job_setup:+$job_setup && }export JAX_PLATFORMS=cpu"
 fi
+
+# Headless MuJoCo rendering (e.g. brax videos): mujoco reads MUJOCO_GL once at import,
+# so pick a backend before python starts. Each candidate is tried in a throwaway process,
+# since a broken EGL crashes mujoco's import. If none works, MUJOCO_GL stays unset and
+# the job still runs; brax_baselines then skips the video.
+gl_probe='if [ -z "${MUJOCO_GL:-}" ] && [ -z "${DISPLAY:-}" ]; then for gl in egl osmesa; do if MUJOCO_GL=$gl poetry run python -c "import mujoco; mujoco.GLContext(8, 8).make_current()" >/dev/null 2>&1; then export MUJOCO_GL=$gl; break; fi; done; fi; echo "MUJOCO_GL=${MUJOCO_GL:-unset}"'
+job_setup="${job_setup:+$job_setup && }{ $gl_probe; }"
 
 case "$scheduler" in
     slurm) out_dir="slurm_out"; status_cmd='squeue -u $USER' ;;
