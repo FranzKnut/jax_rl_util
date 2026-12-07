@@ -526,10 +526,12 @@ def create_sweep_interactively(
         print(launch)
     with open(os.path.join(sweep_dir, f"{name}.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    start_agents = input(f"Start agents for sweep {sweep_path} now? (y/n): ")
-    if start_agents.lower() == "y":
+    server = input(f"Start agents for sweep {sweep_path} on server now? (vsc5): ")
+    if server == "":
+        server = "vsc5"
+    if server:
         print("Starting agents...")
-        os.system(launch)
+        os.system(launch+f" --server {server}")
     return sweep_path, est_runs
 
 

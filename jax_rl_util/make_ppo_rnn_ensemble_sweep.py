@@ -76,7 +76,9 @@ MAIN = Space(
         "model_config.model_name": grid("bptt", "lru", "lrc"),
         "model_config.hidden_size": fixed(32),
         "model_config.num_layers": fixed(2),
-        "model_config.num_modules": grid(1, 5),
+        "model_config.num_modules": grid(5),
+        # Consolidation
+        "cons_config.cons_type": grid("ewc", "si", "none"),
     },
     metric="best_eval_reward",
     goal="maximize",
@@ -122,9 +124,8 @@ SPACES = {
     ),
 }
 
-_modules = ", ".join(map(str, MAIN.params["model_config.num_modules"]["values"]))
 SWEEP_NAMES = {
-    "main": f"PPO ensemble {_modules} modules, env gamma, clip",
+    "main": "PPO ensemble",
     "lrc": "PPO ensemble LRC ablation",
     "long": "PPO ensemble long (48M steps)",
 }

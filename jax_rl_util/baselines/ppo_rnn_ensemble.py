@@ -268,6 +268,7 @@ def train_and_eval(
     logger=DummyLogger(),
     param_overrides=None,
     env: Env = None,
+    cons_state=None,
 ):
     """Train PPO with RNNEnsemble dynamics."""
     config = _prepare_config(config)
@@ -289,6 +290,7 @@ def train_and_eval(
         param_overrides=param_overrides,
         network_cls=EnsembleActorCritic,
         env=env,
+        cons_state=cons_state,
     )
 
 

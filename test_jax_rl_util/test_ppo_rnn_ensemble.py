@@ -1,8 +1,12 @@
 """Integration smoke test for PPO with RNNEnsemble backbone."""
 
+import tempfile
 import unittest
 
+import jax
 import numpy as np
+from jax_rtrl.models.consolidation import WeightConsolidationConfig
+from jax_rtrl.networks.legacy import restore_actor_critic
 from jax_rl_util.envs.environments import EnvironmentConfig
 from jax_rtrl.networks.policies import PolicyConfig
 
@@ -57,6 +61,40 @@ class TestPPOEnsembleIntegration(unittest.TestCase):
                 )
                 reward = train_and_eval(cfg)
                 self.assertTrue(np.isfinite(float(reward)))
+
+    def test_cons_state_loads_for_finetuning(self):  # noqa
+        with tempfile.TemporaryDirectory() as path:
+            cfg = PPOEnsembleParams(
+                logging=None,
+                seed=0,
+                episodes=2,
+                update_steps=1,
+                update_epochs=1,
+                num_minibatches=2,
+                collect_steps=2,
+                rollout_horizon=2,
+                train_batch_size=2,
+                eval_every=1,
+                eval_steps=2,
+                eval_batch_size=1,
+                num_units=8,
+                save_model=True,
+                ckpt_path=path,
+                cons_config=WeightConsolidationConfig(cons_type="si"),
+                env_params=EnvironmentConfig(env_name="CartPole-v1", batch_size=2),
+                model_config=PolicyConfig(model_name="bptt", hidden_size=8),
+            )
+            train_and_eval(cfg)
+            restored = restore_actor_critic(path)
+            self.assertIsNotNone(restored.cons_state)
+            # Same structure as the variables, as RTRRL finetuning expects
+            self.assertEqual(
+                jax.tree.structure(restored.cons_state.reg_strength),
+                jax.tree.structure(restored.variables),
+            )
+            leaves = jax.tree.leaves(restored.cons_state.reg_strength)
+            self.assertTrue(all(np.all(np.isfinite(x)) for x in leaves))
+            self.assertTrue(any(np.any(x != 0) for x in leaves))
 
 
 if __name__ == "__main__":

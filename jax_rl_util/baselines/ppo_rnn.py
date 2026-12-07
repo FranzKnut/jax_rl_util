@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 import pickle
 import time
-from typing import NamedTuple, Sequence
+from typing import Any, NamedTuple, Sequence
 
 from pprint import pprint
 
@@ -19,7 +19,14 @@ import jax.experimental
 import jax.numpy as jnp
 import jax.random as jrandom
 
+from jax_rtrl.models.consolidation import (
+    WeightConsolidation,
+    WeightConsolidationConfig,
+    WeightConsolidationState,
+    init_weight_consolidation_state,
+)
 from jax_rtrl.util.checkpointing import (
+    checkpoint_tree_metadata,
     checkpointing,
     restore_config,
     restore_normalization,
@@ -129,6 +136,13 @@ class PPOParams(RLParams):
     kl_lr_factor_bounds: tuple[float, float] = (1e-2, 10.0)  # Bounds on that factor
 
     sparsity_penalty: float | None = None
+
+    # Weight consolidation, see jax_rtrl.models.consolidation. With cons_config.cons_type set
+    # ("si" or "ewc"), the importance of each parameter is tracked during training and saved
+    # with the checkpoint as (params, cons_state), which RTRRL finetuning can regularize with.
+    cons_config: WeightConsolidationConfig = field(default_factory=WeightConsolidationConfig)
+    cons_factor: float = 0.0  # Weight of the consolidation loss, 0 only tracks the state
+    cons_update: bool = True  # Update the state during training, False keeps it fixed
 
 
 def normalize_legacy_optimizer_config(config_dict: dict) -> dict:
@@ -588,6 +602,55 @@ def adaptive_kl_lr_factor(opt_state, kl, desired_kl, min_factor=1e-2, max_factor
     return (*opt_state[:-1], scale_state), factor
 
 
+CONS_STATE_KEYS = ("omega", "reg_strength", "theta_ref")
+
+
+class PPOTrainState(TrainState):
+    """`TrainState` that also carries the weight consolidation state, None if unused."""
+
+    cons_state: Any = None
+
+
+def cons_state_to_dict(state: WeightConsolidationState | None) -> dict | None:
+    """Convert a consolidation state to the plain dict saved in checkpoints.
+
+    Parameters
+    ----------
+    state : WeightConsolidationState or None
+        Consolidation state.
+
+    Returns
+    -------
+    dict or None
+        The state's trees by field name, None if ``state`` is None.
+    """
+    if state is None:
+        return None
+    return {k: getattr(state, k) for k in CONS_STATE_KEYS}
+
+
+def has_saved_cons_state(path: str) -> bool:
+    """Check whether the checkpoint at ``path`` was saved as ``(params, cons_state)``.
+
+    Parameters
+    ----------
+    path : str
+        Checkpoint directory (containing ``ckpt/``).
+
+    Returns
+    -------
+    bool
+        True if the checkpoint holds a consolidation state.
+    """
+    meta = checkpoint_tree_metadata(path)
+    return (
+        isinstance(meta, (list, tuple))
+        and len(meta) == 2
+        and isinstance(meta[1], dict)
+        and set(meta[1]) == set(CONS_STATE_KEYS)
+    )
+
+
 def make_train(
     config: PPOParams,
     logger: DummyLogger,
@@ -596,8 +659,13 @@ def make_train(
     obs_transform_fn=None,
     act_transform_fn=None,
     env: Env = None,
+    cons_state: WeightConsolidationState | None = None,
 ):
-    """Create the training function."""
+    """Create the training function.
+
+    ``cons_state`` initializes the weight consolidation state, e.g. from a pretrained
+    checkpoint, unless one is restored from ``config.ckpt_path``.
+    """
     if network_cls is None:
         network_cls = ActorCriticRNN
 
@@ -689,9 +757,20 @@ def make_train(
         if ckpt_path.startswith("wandb:"):
             ckpt_path = restore_remote(ckpt_path)
 
+        # Checkpoints of runs with weight consolidation hold (params, cons_state)
+        with_cons = not config.fresh and has_saved_cons_state(ckpt_path)
+        restore_tree = init_params
+        if with_cons:
+            restore_tree = (
+                init_params,
+                cons_state_to_dict(init_weight_consolidation_state(init_params)),
+            )
         (network_params, restored_cfg), save_model = checkpointing(
-            ckpt_path, config.fresh, config, tree=init_params
+            ckpt_path, config.fresh, config, tree=restore_tree
         )
+        restored_cons = None
+        if with_cons and network_params is not None:
+            network_params, restored_cons = network_params
         if restored_cfg:
             restored_cfg = normalize_legacy_optimizer_config(restored_cfg)
             if "ckpt_path" not in restored_cfg:
@@ -707,6 +786,22 @@ def make_train(
                 network_params, copy.deepcopy(param_overrides)
             )
 
+        cons_config = config.cons_config
+        if isinstance(cons_config, dict):
+            cons_config = WeightConsolidationConfig(**cons_config)
+        consolidation = WeightConsolidation(cons_config)
+        track_cons = cons_config.cons_type is not None and config.cons_update
+        _cons_state = None
+        if cons_config.cons_type is not None:
+            if restored_cons is not None:
+                _cons_state = WeightConsolidationState(**restored_cons)
+            elif cons_state is not None:
+                _cons_state = cons_state
+            else:
+                _cons_state = consolidation.init(network_params)
+        elif config.cons_factor:
+            raise ValueError("cons_factor is non-zero, but cons_config.cons_type is None.")
+
         optimizer_config = config.optimizer_params
         if isinstance(optimizer_config, dict):
             optimizer_config = OptimizerConfig(**optimizer_config)
@@ -720,10 +815,11 @@ def make_train(
         if config.desired_kl:
             # Scales the updates by a factor that adaptive_kl_lr_factor adjusts
             tx = optax.chain(tx, optax.inject_hyperparams(optax.scale)(step_size=1.0))
-        train_state = TrainState.create(
+        train_state = PPOTrainState.create(
             apply_fn=network.apply,
             params=network_params,
             tx=tx,
+            cons_state=_cons_state,
         )
 
         # INIT ENV
@@ -1030,7 +1126,7 @@ def make_train(
                 (train_state, rng) = update_state
 
                 def _update_minbatch(
-                    train_state: TrainState,
+                    train_state: PPOTrainState,
                     batch: tuple[Transition, jax.Array, jax.Array],
                 ):
                     def _loss_fn(params):
@@ -1139,7 +1235,31 @@ def make_train(
                         )
                         train_state = train_state.replace(opt_state=opt_state)
                         loss_info["lr_factor"] = lr_factor
-                    train_state = train_state.apply_gradients(grads=grads)
+                    total_grads = grads
+                    if config.cons_factor:
+                        # Pull the weights toward theta_ref, weighted by their importance
+                        cons_loss, cons_grads = jax.value_and_grad(consolidation.loss)(
+                            train_state.params, train_state.cons_state
+                        )
+                        loss_info["consolidation_loss"] = cons_loss
+                        total_grads = jax.tree.map(
+                            lambda g, c: g + config.cons_factor * c, grads, cons_grads
+                        )
+                    old_params = train_state.params
+                    train_state = train_state.apply_gradients(grads=total_grads)
+                    if track_cons:
+                        # Importance from the PPO loss only. SI sums the gradient of the
+                        # objective times the applied update, so pass the negative loss gradient.
+                        updates = jax.tree.map(
+                            jnp.subtract, train_state.params, old_params
+                        )
+                        train_state = train_state.replace(
+                            cons_state=consolidation.step(
+                                train_state.cons_state,
+                                jax.tree.map(jnp.negative, grads),
+                                updates,
+                            )
+                        )
                     return train_state, loss_info
 
                 rng, _rng = jax.random.split(rng)
@@ -1182,6 +1302,20 @@ def make_train(
             update_state, loss_info = jax.lax.scan(
                 _update_epoch, update_state, np.arange(config.update_epochs)
             )
+
+            if track_cons:
+                # Consolidate after each update: SI turns the accumulated importance into
+                # regularization strengths, both SI and EWC move theta_ref to the new params
+                train_state = update_state[0]
+                train_state = train_state.replace(
+                    cons_state=consolidation.episode(
+                        train_state.cons_state, train_state.params
+                    )
+                )
+                update_state = (train_state, update_state[-1])
+                loss_info["consolidation_strength"] = optax.global_norm(
+                    train_state.cons_state.reg_strength
+                )
 
             # UPDATE NORMALIZER after the loss, which must see the rollout's statistics
             if config.normalize_obs:
@@ -1233,6 +1367,7 @@ def make_train(
         best_eval_reward = -np.inf
         eval_reward = initial_eval_reward
         best_params, best_normalizer = runner_state[0].params, runner_state[2]
+        best_cons_state = runner_state[0].cons_state
         steps_since_best = 0
         logger["initial_eval"] = initial_eval_reward
         print(f"Initial eval reward: {initial_eval_reward:.2f}")
@@ -1279,6 +1414,7 @@ def make_train(
                         ] = float(eval_reward)
                         trajectories = _traj
                         best_params, best_normalizer = runner_state[0].params, runner_state[2]
+                        best_cons_state = runner_state[0].cons_state
                     else:
                         steps_since_best += 1
                     log_steps = (
@@ -1345,7 +1481,10 @@ def make_train(
         finally:
             # Save the best model
             if config.save_model:
-                save_model(best_params)
+                if best_cons_state is not None:
+                    save_model((best_params, cons_state_to_dict(best_cons_state)))
+                else:
+                    save_model(best_params)
                 save_normalization(
                     ckpt_path,
                     {
@@ -1403,6 +1542,7 @@ def train_and_eval(
     obs_transform_fn=None,
     act_transform_fn=None,
     env: Env = None,
+    cons_state: WeightConsolidationState | None = None,
 ):
     """Run training."""
     rng = jax.random.PRNGKey(config.seed)
@@ -1416,6 +1556,7 @@ def train_and_eval(
             obs_transform_fn=obs_transform_fn,
             act_transform_fn=act_transform_fn,
             env=env,
+            cons_state=cons_state,
         )(rng)
 
         if config.env_params.env_name == "dronegym":
