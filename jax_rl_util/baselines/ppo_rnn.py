@@ -28,6 +28,9 @@ from jax_rtrl.models.consolidation import (
 from jax_rtrl.util.checkpointing import (
     checkpoint_tree_metadata,
     checkpointing,
+    model_artifact_name,
+    remove_temporary_ckpt,
+    run_ckpt_path,
     restore_config,
     restore_normalization,
     restore_remote,
@@ -44,6 +47,7 @@ from tqdm import trange
 from jax_rl_util.envs import EnvironmentConfig, print_env_info
 from jax_rl_util.util.logging_util import (
     DummyLogger,
+    WandbLogger,
     log_norms,
     update_nested_dict,
     with_logger,
@@ -753,9 +757,13 @@ def make_train(
         init_params = network.init(init_rng, None, init_x)
 
         # Set up checkpointing (match RTRRLAgent restore behavior).
-        ckpt_path = config.ckpt_path or f"output/{config.model}-{config.num_units}"
-        if ckpt_path.startswith("wandb:"):
-            ckpt_path = restore_remote(ckpt_path)
+        # Each run gets its own directory, since parallel sweep runs would otherwise
+        # overwrite each other's checkpoints. With wandb it's temporary and deleted after
+        # the upload, other loggers don't upload models, so they keep it.
+        temporary_ckpt = not config.ckpt_path and isinstance(logger, WandbLogger)
+        ckpt_path = run_ckpt_path(
+            "models", config.env_params.env_name, logger, config.ckpt_path, temporary=temporary_ckpt
+        )
 
         # Checkpoints of runs with weight consolidation hold (params, cons_state)
         with_cons = not config.fresh and has_saved_cons_state(ckpt_path)
@@ -1493,8 +1501,13 @@ def make_train(
                         if best_normalizer[part] is not None
                     },
                 )
-                logger.log_model("best_model", ckpt_path)
+                logger.log_model(
+                    model_artifact_name("models", config.env_params.env_name, logger), ckpt_path
+                )
                 print("Uploaded best model to wandb.")
+            if temporary_ckpt:
+                # wandb copied the files into its staging area when logging the artifact
+                remove_temporary_ckpt(ckpt_path)
             if config.record_best_eval_episode and trajectories is not None:
 
                 def _prep_ep(t):
