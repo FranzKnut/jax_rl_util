@@ -46,6 +46,13 @@ class PPOEnsembleParams(base_ppo.PPOParams):
             dist_scale_bounds=(1e-3, 1.0),  # sigma floor as in Brax
         )
     )
+    # Critic model, used if separate_critic. Otherwise the critic copies model_config.
+    separate_critic: bool = False
+    critic_config: PolicyConfig = field(
+        default_factory=lambda: PolicyConfig(
+            model_name="mlp", hidden_size=256, num_layers=3, num_modules=1
+        )
+    )
     rnn_config: RNNEnsembleConfig | None = (
         None  # Shared RNN before actor and critic, e.g. from an RTRRL checkpoint
     )
@@ -143,7 +150,12 @@ class EnsembleActorCritic(nn.Module):
                     policy_cfg, out_dist="ScaledNormalTanh", dist_loc_bounds=(low, high)
                 )
 
-        critic_cfg = replace(policy_cfg, out_dist="Deterministic")
+        if self.config.separate_critic:
+            critic_cfg = replace(
+                _downcast(self.config.critic_config), use_cnn=False, out_dist="Deterministic"
+            )
+        else:
+            critic_cfg = replace(policy_cfg, out_dist="Deterministic")
 
         self.cell = RNNActorCritic(
             a_dim=self.action_dim,

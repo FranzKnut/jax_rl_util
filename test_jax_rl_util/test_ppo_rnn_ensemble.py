@@ -96,6 +96,35 @@ class TestPPOEnsembleIntegration(unittest.TestCase):
             self.assertTrue(all(np.all(np.isfinite(x)) for x in leaves))
             self.assertTrue(any(np.any(x != 0) for x in leaves))
 
+    def test_separate_critic_restores(self):  # noqa
+        """Finetuning must rebuild a separate critic from critic_config, not model_config."""
+        with tempfile.TemporaryDirectory() as path:
+            cfg = PPOEnsembleParams(
+                logging=None,
+                seed=0,
+                episodes=2,
+                update_steps=1,
+                update_epochs=1,
+                num_minibatches=2,
+                collect_steps=2,
+                rollout_horizon=2,
+                train_batch_size=2,
+                eval_every=1,
+                eval_steps=2,
+                eval_batch_size=1,
+                num_units=8,
+                save_model=True,
+                ckpt_path=path,
+                separate_critic=True,
+                critic_config=PolicyConfig(model_name="mlp", hidden_size=16, num_layers=2),
+                env_params=EnvironmentConfig(env_name="CartPole-v1", batch_size=2),
+                model_config=PolicyConfig(model_name="bptt", hidden_size=8, num_modules=2),
+            )
+            reward = train_and_eval(cfg)
+            self.assertTrue(np.isfinite(float(reward)))
+            critic = restore_actor_critic(path).config.critic_config
+            self.assertEqual((critic.model_name, critic.layers), ("mlp", (16, 16)))
+
 
 if __name__ == "__main__":
     unittest.main()

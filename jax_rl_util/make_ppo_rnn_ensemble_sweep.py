@@ -78,7 +78,7 @@ MAIN = Space(
         "model_config.num_layers": fixed(2),
         "model_config.num_modules": grid(5),
         # Consolidation
-        "cons_config.cons_type": grid("ewc", "si", "none"),
+        "cons_config.cons_type": grid("ewc", "si", None),
     },
     metric="best_eval_reward",
     goal="maximize",
