@@ -19,6 +19,16 @@ Spaces:
   and halfcheetah.
 - ``long``: BPTT only, 15000 updates (48M env steps), close to the Brax PPO
   budget of about 50M.
+- ``arch``: why the ensemble trails Brax on halfcheetah, hopper and walker2d.
+  Crosses a recurrent (BPTT) vs feedforward (MLP) actor with the default
+  critic (a copy of the actor) vs a separate 256x3 MLP critic, and rewards
+  as is vs divided by the return std (``scale_reward``), since the value loss
+  dominates the shared gradient clip. Evals every 20 updates to save time.
+- ``pomdp``: velocities masked out (``obs_mask="positions"``, see
+  `POSITION_OBS`), so solving the task needs memory. The MLP is the
+  memoryless control for BPTT, LRU and LRC. Evals every 20 updates.
+- ``envs``: 32 envs x 100 steps vs 256 envs x 20 steps per update, at the
+  same total of about 9.6M env steps. Two sweeps, one per env count.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -36,6 +46,7 @@ from jax_rl_util.util.sweeping import (
     fixed,
     grid,
     is_trial_run,
+    iter_splits,
     make_sweep_config,
 )
 
@@ -56,7 +67,10 @@ MAIN = Space(
         "debug": fixed(False),
         "seed": grid(1, 2),
         "episodes": fixed(3000),
-        "patience": fixed(0),  # No early stopping, every run gets the full budget
+        "patience": fixed(0),
+        "collect_steps": fixed(100),
+        "eval_every": fixed(1),
+        "scale_reward": fixed(False),  # Divide rewards by the discounted return's std  # No early stopping, every run gets the full budget
         # Logging
         "log_code": fixed(False),
         "save_model": fixed(True),
@@ -66,7 +80,7 @@ MAIN = Space(
         ),
         "env_params.batch_size": fixed(32),
         "env_params.max_ep_length": fixed(1000),
-        "env_params.obs_mask": fixed(None),
+        "env_params.obs_mask": fixed(None),  # "positions" applies POSITION_OBS
         # Optimizer
         "optimizer_params.opt_name": fixed("adam"),
         "optimizer_params.learning_rate": grid(3e-4),
@@ -77,6 +91,7 @@ MAIN = Space(
         "model_config.hidden_size": fixed(32),
         "model_config.num_layers": fixed(2),
         "model_config.num_modules": grid(5),
+        "separate_critic": fixed(False),  # True uses critic_config, a 256x3 MLP
         # Consolidation
         "cons_config.cons_type": grid("ewc", "si", None),
     },
@@ -107,6 +122,22 @@ def variant(base: Space, **overrides) -> Space:
     return dataclasses.replace(base, params=base.params | params)
 
 
+
+def _ranges(*bounds: tuple[int, int]) -> tuple[int, ...]:
+    return tuple(i for lo, hi in bounds for i in range(lo, hi))
+
+
+# Observation indices without velocities. Brax obs start with qpos (root x, y
+# excluded), then qvel. Humanoid follows with com inertia (11 bodies x 10),
+# com velocity (11 x 6) and actuator forces; it keeps qpos and com inertia.
+POSITION_OBS = {
+    "hopper": _ranges((0, 5)),
+    "walker2d": _ranges((0, 8)),
+    "halfcheetah": _ranges((0, 8)),
+    "ant": _ranges((0, 13)),
+    "humanoid": _ranges((0, 22), (45, 155)),
+}
+
 SPACES = {
     "main": MAIN,
     "lrc": variant(
@@ -122,18 +153,65 @@ SPACES = {
         episodes=fixed(15000),
         model_config__model_name=fixed("bptt"),
     ),
+    "arch": variant(
+        MAIN,
+        env_params__env_name=grid("halfcheetah", "hopper", "walker2d"),
+        model_config__model_name=grid("bptt", "mlp"),
+        separate_critic=grid(False, True),
+        scale_reward=grid(False, True),
+        eval_every=fixed(20),  # Eval was ~98% of env steps at eval_every=1
+        cons_config__cons_type=fixed("ewc"),  # Training ignores it while cons_factor=0
+    ),
+    "pomdp": variant(
+        MAIN,
+        env_params__obs_mask=fixed("positions"),
+        model_config__model_name=grid("mlp", "bptt", "lru", "lrc"),
+        cons_config__cons_type=fixed("ewc"),
+        eval_every=fixed(20),
+    ),
+    # One sweep per env count, each with about 9.6M env steps in total
+    "envs": dataclasses.replace(
+        variant(
+            MAIN,
+            env_params__env_name=grid("halfcheetah", "hopper", "walker2d"),
+            model_config__model_name=fixed("bptt"),
+            cons_config__cons_type=fixed("ewc"),
+            scale_reward=fixed(True),
+            eval_every=fixed(20),
+        ),
+        splits=(
+            {
+                "32envs": {
+                    "env_params.batch_size": fixed(32),
+                    "collect_steps": fixed(100),
+                    "episodes": fixed(3000),
+                },
+                "256envs": {
+                    "env_params.batch_size": fixed(256),
+                    "collect_steps": fixed(20),
+                    "episodes": fixed(1875),
+                },
+            },
+        ),
+    ),
 }
 
 SWEEP_NAMES = {
     "main": "PPO ensemble",
     "lrc": "PPO ensemble LRC ablation",
     "long": "PPO ensemble long (48M steps)",
+    "arch": "PPO ensemble MLP vs RNN actor x wide critic",
+    "pomdp": "PPO ensemble POMDP (positions only), MLP vs RNNs",
+    "envs": "PPO ensemble parallel envs",
 }
 
 
-def train_with_env_gamma(hparams, logger):
+def train_with_env_defaults(hparams, logger):
     """
-    Train with the discount of `GAMMA_PER_ENV` for the run's env.
+    Train with the env's discount from `GAMMA_PER_ENV` and resolved obs mask.
+
+    An obs_mask of ``"positions"`` becomes the env's indices in `POSITION_OBS`.
+    The run's config keeps the name, which is easier to filter by.
 
     Parameters
     ----------
@@ -147,8 +225,14 @@ def train_with_env_gamma(hparams, logger):
     float
         Best eval reward.
     """
-    gamma = GAMMA_PER_ENV.get(hparams.env_params.env_name, hparams.gamma)
+    env_name = hparams.env_params.env_name
+    gamma = GAMMA_PER_ENV.get(env_name, hparams.gamma)
     hparams = replace(hparams, gamma=gamma)
+    if hparams.env_params.obs_mask == "positions":
+        hparams = replace(
+            hparams,
+            env_params=replace(hparams.env_params, obs_mask=POSITION_OBS[env_name]),
+        )
     run = getattr(logger, "run", None)
     if run is not None:
         run.config.update({"gamma": gamma}, allow_val_change=True)
@@ -158,7 +242,7 @@ def train_with_env_gamma(hparams, logger):
 def run_trial():
     """Train PPO with an RNN ensemble as one run of the sweep."""
     with_logger(
-        train_with_env_gamma,
+        train_with_env_defaults,
         PPOEnsembleParams(logging="wandb", repo=ENTITY),
     )
 
@@ -180,16 +264,18 @@ def main(space: str = "main", program: str = __file__):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--space", choices=list(SPACES), default=space)
     space = parser.parse_known_args()[0].space
-    create_sweep(
-        make_sweep_config(
-            SPACES[space],
-            PPOEnsembleParams,
-            program=program,
-            name=SWEEP_NAMES[space],
-        ),
-        PPOEnsembleParams(repo=ENTITY),
-        gpu=True,
-    )
+    base = SPACES[space]
+    for suffix, params in iter_splits(base):
+        create_sweep(
+            make_sweep_config(
+                dataclasses.replace(base, params=base.params | params, splits=()),
+                PPOEnsembleParams,
+                program=program,
+                name=" ".join(filter(None, [SWEEP_NAMES[space], suffix])),
+            ),
+            PPOEnsembleParams(repo=ENTITY),
+            needs_gpu=True,
+        )
 
 
 if __name__ == "__main__":

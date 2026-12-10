@@ -419,7 +419,7 @@ def create_sweep_interactively(
     entity: str = WANDB_ENTITY,
     print_agent_command: bool = True,
     num_runs: int | None = None,
-    gpu: bool | None = None,
+    needs_gpu: bool | None = None,
     sweep_dir: str = "sweeps",
     **kwargs,
 ) -> str:
@@ -449,7 +449,7 @@ def create_sweep_interactively(
         Target number of runs, e.g. for random or bayes sweeps. By default
         the grid size from `count_combinations`; for grid sweeps it must
         equal that.
-    gpu : bool, optional
+    needs_gpu : bool, optional
         Whether the sweep runs on GPU or CPU nodes. If not given, the user is
         asked to confirm.
     sweep_dir : str, optional
@@ -477,8 +477,8 @@ def create_sweep_interactively(
         if _is_swept(v):
             print(f"- {k}: {_format_values(v)}")
     name = input(f'Enter custom sweep name ("{sweep_config.get("name", "")}"):  ')
-    if gpu is None:
-        gpu = input("Run on GPU? (y/n): ").lower() == "y"
+    if needs_gpu is None:
+        needs_gpu = input("Run on GPU? (y/n): ").lower() == "y"
 
     git_hash = None
     if config_repo_dir is not None:
@@ -519,7 +519,7 @@ def create_sweep_interactively(
     lines.append(f"URL: https://wandb.ai/{entity}/{project}/sweeps/{sweep_id}")
     if print_agent_command:
         launch = f'./launch_batch_slurm.sh "wandb agent {sweep_path}" {est_runs}'
-        if gpu:
+        if needs_gpu:
             launch += " --gpu"
         lines.append(f"Launch: {launch}")
         print(f"Created sweep {sweep_path}. Start an agent with:")
@@ -567,7 +567,7 @@ def create_sweep(
     based_on_sweep: str | None = None,
     print_agent_command: bool = True,
     num_runs: int | None = None,
-    gpu: bool | None = None,
+    needs_gpu: bool | None = None,
     sweep_dir: str = "sweeps",
 ) -> str:
     """Print or create a sweep, as chosen by the `SweepConfig` command line options.
@@ -595,7 +595,7 @@ def create_sweep(
         See `create_sweep_interactively`.
     num_runs : int, optional
         See `create_sweep_interactively`.
-    gpu : bool, optional
+    needs_gpu : bool, optional
         Whether to use a GPU for the sweep.
     sweep_dir : str, optional
         Folder for the sweep's description; ``--sweep_dir`` overrides it.
@@ -620,6 +620,7 @@ def create_sweep(
         entity=entity,
         print_agent_command=print_agent_command,
         num_runs=num_runs,
+        needs_gpu=needs_gpu,
         sweep_dir=options.sweep_dir or sweep_dir,
     )
     return sweep_path
@@ -740,6 +741,9 @@ def get_representative_models_for_sweep(
             print(f"Run {run.name} has no model artifacts, skipping.")
             continue
         if filter_fn and not filter_fn(run):
+            continue
+        if metric_key not in run.summary:
+            print(f"Run {run.name} has no {metric_key}, skipping.")
             continue
         cfg = run.load_full_data()["config"]
         group = tuple(
