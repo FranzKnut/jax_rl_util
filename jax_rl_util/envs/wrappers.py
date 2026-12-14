@@ -345,6 +345,32 @@ class GrayscaleWrapper(Wrapper):
         return env_state.replace(obs=gray_obs)
 
 
+class CropStatusBarWrapper(Wrapper):
+    """Remove the 12-row CarRacing status bar from the bottom of observations."""
+
+    status_bar_height = 12
+
+    def _crop_status_bar(self, state):
+        if state.obs.ndim < 3:
+            raise ValueError(
+                f"Expected image observations with (..., H, W, C) shape, got {state.obs.shape}."
+            )
+        if state.obs.shape[-3] <= self.status_bar_height:
+            raise ValueError(
+                f"Image height must exceed {self.status_bar_height} rows to crop the status bar; "
+                f"got {state.obs.shape[-3]}."
+            )
+        return state.replace(obs=state.obs[..., :-self.status_bar_height, :, :])
+
+    def reset(self, rng: jnp.ndarray) -> jnp.ndarray:
+        """Crop the reset observation."""
+        return self._crop_status_bar(self.env.reset(rng))
+
+    def step(self, state: jnp.ndarray, action: jnp.ndarray, **kwargs) -> jnp.ndarray:
+        """Crop the next observation."""
+        return self._crop_status_bar(self.env.step(state, action, **kwargs))
+
+
 class PopJymBraxWrapper(GymnaxBraxWrapper):
     """Wrap Gymnax envs for use with Brax Wrappers."""
 
