@@ -97,6 +97,7 @@ MAIN = Space(
     },
     metric="best_eval_reward",
     goal="maximize",
+    runs_per_agent=2,  # Runs take up to 7 h; GPU jobs get 24 h
 )
 
 
@@ -148,10 +149,10 @@ SPACES = {
         model_config__num_layers=grid(1, 2),
         model_config__num_modules=fixed(1),
     ),
-    "long": variant(
-        MAIN,
-        episodes=fixed(15000),
-        model_config__model_name=fixed("bptt"),
+    # 5x main's episodes; slow envs may not even fit one run into 24 h
+    "long": dataclasses.replace(
+        variant(MAIN, episodes=fixed(15000), model_config__model_name=fixed("bptt")),
+        runs_per_agent=1,
     ),
     "arch": variant(
         MAIN,
@@ -275,6 +276,7 @@ def main(space: str = "main", program: str = __file__):
             ),
             PPOEnsembleParams(repo=ENTITY),
             needs_gpu=True,
+            runs_per_agent=base.runs_per_agent,
         )
 
 

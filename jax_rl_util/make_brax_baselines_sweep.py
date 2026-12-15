@@ -84,4 +84,5 @@ if __name__ == "__main__":
             ),
             BraxBaselineConfig(repo="tuwien_roboracer"),
             needs_gpu=True,
+            runs_per_agent=30,  # Runs take up to 0.5 h; GPU jobs get 24 h
         )

@@ -29,6 +29,7 @@ from simple_parsing import DashVariant
 from jax_rl_util.util.logging_util import WANDB_ENTITY, LoggableConfig
 
 TRIAL_FLAG = "--trial"
+MAX_QUEUED_JOBS = 40  # datalab's per-user queue limit
 
 
 @dataclasses.dataclass
@@ -39,6 +40,7 @@ class SweepConfig:
     entity: str | None = None  # overrides the entity given by the script
     dry_run: bool = False  # print the config without creating the sweep
     sweep_dir: str | None = None  # folder for the sweep's .md; overrides the script's
+    runs_per_agent: int | None = None  # trials per agent job; overrides the script's
 
 
 # Building sweep configs
@@ -95,6 +97,8 @@ class Space:
         be a grid.
     runs : int, optional
         Target runs. For grid, `create_sweep` fails unless it equals the grid size.
+    runs_per_agent : int, optional
+        Trials per agent job, for `create_sweep`'s `runs_per_agent`.
     """
 
     params: dict
@@ -103,6 +107,7 @@ class Space:
     splits: tuple[dict, ...] = ()
     method: Method = "grid"
     runs: int | None = None
+    runs_per_agent: int | None = None
 
 
 def iter_splits(space: Space | None, *args):
@@ -411,6 +416,47 @@ def _check_num_runs(sweep_config: dict, num_runs: int | None) -> int:
     return num_runs or grid_size
 
 
+def launch_command(
+    sweep_path: str,
+    est_runs: int,
+    needs_gpu: bool | None = None,
+    runs_per_agent: int | None = None,
+) -> str:
+    """
+    Build the ``launch_batch_slurm.sh`` command that starts agents for a sweep.
+
+    Parameters
+    ----------
+    sweep_path : str
+        Sweep path ``<entity>/<project>/<sweep_id>``.
+    est_runs : int
+        Runs in the sweep.
+    needs_gpu : bool, optional
+        Whether to submit to GPU nodes.
+    runs_per_agent : int, optional
+        Trials per agent job; see `create_sweep_interactively`.
+
+    Returns
+    -------
+    str
+        The shell command.
+    """
+    if runs_per_agent is not None and runs_per_agent < 1:
+        raise ValueError(f"runs_per_agent must be positive, got {runs_per_agent}.")
+    num_jobs = -(-est_runs // (runs_per_agent or 1))
+    if num_jobs > MAX_QUEUED_JOBS:
+        print(
+            f"Warning: {num_jobs} jobs exceed the queue limit of {MAX_QUEUED_JOBS}."
+            " Consider raising runs_per_agent."
+        )
+    launch = f'./launch_batch_slurm.sh "wandb agent {sweep_path}" {num_jobs}'
+    if runs_per_agent:
+        launch += f" --count {runs_per_agent}"
+    if needs_gpu:
+        launch += " --gpu"
+    return launch
+
+
 def create_sweep_interactively(
     sweep_config: dict,
     project: str | None = None,
@@ -420,6 +466,7 @@ def create_sweep_interactively(
     print_agent_command: bool = True,
     num_runs: int | None = None,
     needs_gpu: bool | None = None,
+    runs_per_agent: int | None = None,
     sweep_dir: str = "sweeps",
     **kwargs,
 ) -> str:
@@ -452,6 +499,11 @@ def create_sweep_interactively(
     needs_gpu : bool, optional
         Whether the sweep runs on GPU or CPU nodes. If not given, the user is
         asked to confirm.
+    runs_per_agent : int, optional
+        Trials each agent job runs before it exits (``wandb agent --count``).
+        The launch command then starts ``ceil(est_runs / runs_per_agent)``
+        jobs. By default each agent runs until the sweep is done, and one
+        job is started per run.
     sweep_dir : str, optional
         Folder for the sweep's description, created if missing.
     **kwargs
@@ -518,9 +570,7 @@ def create_sweep_interactively(
         lines.append(f"Based on sweep: {based_on_sweep}")
     lines.append(f"URL: https://wandb.ai/{entity}/{project}/sweeps/{sweep_id}")
     if print_agent_command:
-        launch = f'./launch_batch_slurm.sh "wandb agent {sweep_path}" {est_runs}'
-        if needs_gpu:
-            launch += " --gpu"
+        launch = launch_command(sweep_path, est_runs, needs_gpu, runs_per_agent)
         lines.append(f"Launch: {launch}")
         print(f"Created sweep {sweep_path}. Start an agent with:")
         print(launch)
@@ -568,6 +618,7 @@ def create_sweep(
     print_agent_command: bool = True,
     num_runs: int | None = None,
     needs_gpu: bool | None = None,
+    runs_per_agent: int | None = None,
     sweep_dir: str = "sweeps",
 ) -> str:
     """Print or create a sweep, as chosen by the `SweepConfig` command line options.
@@ -597,6 +648,8 @@ def create_sweep(
         See `create_sweep_interactively`.
     needs_gpu : bool, optional
         Whether to use a GPU for the sweep.
+    runs_per_agent : int, optional
+        See `create_sweep_interactively`; ``--runs_per_agent`` overrides it.
     sweep_dir : str, optional
         Folder for the sweep's description; ``--sweep_dir`` overrides it.
 
@@ -608,7 +661,10 @@ def create_sweep(
     options = parse_sweep_args()
     if options.dry_run:
         pprint(sweep_config)
-        print("Est. runs:", _check_num_runs(sweep_config, num_runs))
+        est_runs = _check_num_runs(sweep_config, num_runs)
+        print("Est. runs:", est_runs)
+        runs_per_agent = options.runs_per_agent or runs_per_agent
+        print(launch_command("<sweep_path>", est_runs, needs_gpu, runs_per_agent))
         return "dry-run"
     project = options.project or project or (default and default.project_name)
     entity = options.entity or entity or (default and default.repo) or WANDB_ENTITY
@@ -621,6 +677,7 @@ def create_sweep(
         print_agent_command=print_agent_command,
         num_runs=num_runs,
         needs_gpu=needs_gpu,
+        runs_per_agent=options.runs_per_agent or runs_per_agent,
         sweep_dir=options.sweep_dir or sweep_dir,
     )
     return sweep_path

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Launch jobs running `python -m <command>` on a SLURM server or a plain server via tmux.
 #
-#   ./launch_batch_slurm.sh [--no-prep] [--gpu] [--server vsc5|datalab|t400|t400-2] <command> [jobs_per_server]
+#   ./launch_batch_slurm.sh [--no-prep] [--gpu] [--count N] [--server vsc5|datalab|t400|t400-2] <command> [jobs_per_server]
 #
 # --no-prep skips the git pull / poetry update step on the servers.
+# --count N lets each `wandb agent` job run N trials before exiting (wandb's --count).
 # --gpu submits to the server's GPU partition (SLURM) or leaves the GPU visible (tmux).
 # --server picks the server (default: datalab).
 #
@@ -13,18 +14,22 @@
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 repo_dir=$(basename "$repo_root")
 repo_url=$(git -C "$repo_root" remote get-url origin 2>/dev/null)
-usage="usage: ./launch_batch_slurm.sh [--no-prep] [--gpu] [--server vsc5|datalab|t400|t400-2] <command> [jobs_per_server]"
+usage="usage: ./launch_batch_slurm.sh [--no-prep] [--gpu] [--count N] [--server vsc5|datalab|t400|t400-2] <command> [jobs_per_server]"
 
 skip_prep=0
 use_gpu=0
+count=""
 server="datalab"
 args=()
 while (( $# )); do
     case "$1" in
         --no-prep) skip_prep=1 ;;
         --gpu) use_gpu=1 ;;
+        --count) count=${2:?$usage}; shift ;;
+        --count=*) count=${1#--count=} ;;
         --server) server=${2:?$usage}; shift ;;
         --server=*) server=${1#--server=} ;;
+        -*) echo "Unknown option: $1"; echo "$usage"; exit 1 ;;
         *) args+=("$1") ;;
     esac
     shift
@@ -46,8 +51,9 @@ case "$server" in
         # NVCC needs a writable tmp dir with enough space
         job_setup="export TMPDIR=/scratch/tmp && mkdir -p \$TMPDIR && source ~/.bashrc && micromamba activate jax"
         sbatch_args="--mem=200GB"
-        cpu_args="--partition=CPU-amd"
-        gpu_args="--gpus=1"
+        # Partition maxima; create_sweep's runs_per_agent must fit in them
+        cpu_args="--partition=CPU-amd --time=6:00:00"
+        gpu_args="--gpus=1 --time=24:00:00"
         ;;
     vsc5)
         servers=("vsc5")
@@ -95,6 +101,12 @@ prep="git pull && { $activate && poetry update; }"
 
 cmd=${1:?$usage}
 num_tasks=${2:-1}
+
+if [[ -n $count ]]; then
+    [[ $count =~ ^[1-9][0-9]*$ ]] || { echo "--count must be a positive integer, got: $count"; exit 1; }
+    [[ $cmd == "wandb agent "* ]] || { echo "--count only applies to 'wandb agent' commands"; exit 1; }
+    cmd="wandb agent --count $count ${cmd#wandb agent }"
+fi
 
 launch="poetry run python -m $cmd"
 [[ $scheduler == slurm ]] && launch="job_slurm.sh $launch"

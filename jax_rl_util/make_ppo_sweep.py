@@ -71,4 +71,6 @@ if __name__ == "__main__":
                 name=f"PPO {PARAMS['num_units']['value']}",
             ),
             PPOParams(),
+            needs_gpu=True,  # The last sweep ran on GPU nodes
+            runs_per_agent=4,  # Runs take up to 4.7 h; GPU jobs get 24 h
         )
