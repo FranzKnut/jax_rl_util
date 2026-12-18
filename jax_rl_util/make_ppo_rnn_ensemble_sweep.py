@@ -34,6 +34,12 @@ Spaces:
   8 epochs x 32 minibatches, values and GAE recomputed per minibatch,
   separate 5x256 MLP critic). Doesn't build on ``main``, which pins the
   defaults from before 2026-12-18. The MLP actor is closest to Brax PPO.
+- ``pomdp_brax``: like ``brax``, but each env shows either positions only
+  (``obs_mask="positions"``) or velocities only (``"velocities"``), the
+  "-P" and "-V" POMDP variants of these tasks. Looks for tasks where the
+  memoryless MLP fails and the RNNs are needed. Positions only needs a few
+  steps of memory (velocities from differences); velocities only needs to
+  integrate over the whole episode.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -182,6 +188,19 @@ POSITION_OBS = {
     "humanoid": _ranges((0, 22), (45, 155)),
 }
 
+# Observation indices without positions: qvel, and for humanoid also com velocity
+# (actuator forces are left out, as in POSITION_OBS).
+VELOCITY_OBS = {
+    "hopper": _ranges((5, 11)),
+    "walker2d": _ranges((8, 17)),
+    "halfcheetah": _ranges((8, 17)),
+    "ant": _ranges((13, 27)),
+    "humanoid": _ranges((22, 45), (155, 221)),
+}
+
+# Named obs masks, resolved per env in `train_with_env_defaults`
+OBS_MASKS = {"positions": POSITION_OBS, "velocities": VELOCITY_OBS}
+
 SPACES = {
     "main": MAIN,
     "lrc": variant(
@@ -241,6 +260,17 @@ SPACES = {
 }
 
 SPACES["brax"] = BRAX
+SPACES["pomdp_brax"] = dataclasses.replace(
+    BRAX,
+    params=BRAX.params
+    | {
+        # Humanoid is left out: slowest, and its obs mix in com inertia and forces
+        "env_params.env_name": grid("hopper", "halfcheetah", "ant", "walker2d"),
+        "env_params.obs_mask": grid("positions", "velocities"),
+    },
+    # A brax-space run took 4 min on a datalab GPU (hopper, MLP); 8 jobs stay under the queue limit
+    runs_per_agent=8,
+)
 
 SWEEP_NAMES = {
     "main": "PPO ensemble",
@@ -250,6 +280,7 @@ SWEEP_NAMES = {
     "pomdp": "PPO ensemble POMDP (positions only), MLP vs RNNs",
     "envs": "PPO ensemble parallel envs",
     "brax": "PPO ensemble, Brax-like defaults",
+    "pomdp_brax": "PPO ensemble POMDP (positions or velocities only), Brax-like defaults",
 }
 
 
@@ -257,8 +288,8 @@ def train_with_env_defaults(hparams, logger):
     """
     Train with the env's discount from `GAMMA_PER_ENV` and resolved obs mask.
 
-    An obs_mask of ``"positions"`` becomes the env's indices in `POSITION_OBS`.
-    The run's config keeps the name, which is easier to filter by.
+    A named obs_mask from `OBS_MASKS` (``"positions"`` or ``"velocities"``) becomes
+    the env's indices. The run's config keeps the name, which is easier to filter by.
 
     Parameters
     ----------
@@ -275,10 +306,11 @@ def train_with_env_defaults(hparams, logger):
     env_name = hparams.env_params.env_name
     gamma = GAMMA_PER_ENV.get(env_name, hparams.gamma)
     hparams = replace(hparams, gamma=gamma)
-    if hparams.env_params.obs_mask == "positions":
+    obs_mask = hparams.env_params.obs_mask
+    if isinstance(obs_mask, str):
         hparams = replace(
             hparams,
-            env_params=replace(hparams.env_params, obs_mask=POSITION_OBS[env_name]),
+            env_params=replace(hparams.env_params, obs_mask=OBS_MASKS[obs_mask][env_name]),
         )
     run = getattr(logger, "run", None)
     if run is not None:
