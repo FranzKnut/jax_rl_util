@@ -34,7 +34,15 @@ MODEL_DOWNCAST = {
 
 @dataclass
 class PPOEnsembleParams(base_ppo.PPOParams):
-    """PPO params with RNNEnsemble backbone configuration."""
+    """PPO params with RNNEnsemble backbone configuration.
+
+    The training defaults follow Brax PPO, see `PPOParams`. So does the critic, a separate
+    5x256 MLP with swish units like Brax' value network. The actor stays an RNN ensemble
+    (Brax: a 4x32 swish MLP), with the same tanh-squashed Normal and sigma floor of 1e-3.
+    """
+
+    # Fields that older checkpoints lack, with the value they trained with
+    EXTRA_RESUME_DEFAULTS = {"separate_critic": False}
 
     project_name: str = "ppo_rnn_ensemble"
     logging: str | None = "wandb"
@@ -47,10 +55,10 @@ class PPOEnsembleParams(base_ppo.PPOParams):
         )
     )
     # Critic model, used if separate_critic. Otherwise the critic copies model_config.
-    separate_critic: bool = False
+    separate_critic: bool = True
     critic_config: PolicyConfig = field(
         default_factory=lambda: PolicyConfig(
-            model_name="mlp", hidden_size=256, num_layers=3, num_modules=1
+            model_name="mlp", hidden_size=256, num_layers=5, num_modules=1
         )
     )
     rnn_config: RNNEnsembleConfig | None = (
@@ -59,23 +67,24 @@ class PPOEnsembleParams(base_ppo.PPOParams):
     train_encoder: bool = (
         False  # Let gradients flow into the encoder and the shared RNN
     )
-    env_params: EnvironmentConfig = field(
-        default_factory=lambda: EnvironmentConfig(
-            env_name="halfcheetah",
-            init_kwargs={"backend": "spring"},
-            batch_size=2048,
-        )
-    )
-    optimizer_params: OptimizerConfig = field(
-        default_factory=lambda: OptimizerConfig(
-            opt_name="adam",
-            learning_rate=3e-4,
-        )
-    )
-    normalize_obs: bool = True  # Normalize observations with running statistics
-    gamma: float = 0.95  # Discount factor
-    ent_coef: float = 0.001  # Entropy regularization coefficient
-    clip_value: bool = False  # Clip value updates to clip_eps around the rollout value
+
+
+# PPOEnsembleParams defaults before they followed Brax (2026-12-18), see
+# `base_ppo.PRE_BRAX_DEFAULTS`. The ensemble already used Brax' env, obs normalization,
+# gamma, entropy cost and no value clipping.
+PRE_BRAX_DEFAULTS = {
+    **{
+        k: v
+        for k, v in base_ppo.PRE_BRAX_DEFAULTS.items()
+        if k not in ("env_params.env_name", "env_params.init_kwargs", "env_params.batch_size")
+    },
+    "normalize_obs": True,
+    "gamma": 0.95,
+    "ent_coef": 0.001,
+    "clip_value": False,
+    "separate_critic": False,
+    "critic_config.num_layers": 3,
+}
 
 
 def _resolve_rnn_config(config: "PPOEnsembleParams") -> PolicyConfig:
@@ -316,6 +325,7 @@ if __name__ == "__main__":
         restored = base_ppo.restore_config(restore_path)
         if restored:
             restored = base_ppo.normalize_legacy_optimizer_config(restored)
+            restored = base_ppo.apply_resume_defaults(restored, PPOEnsembleParams)
             restored["ckpt_path"] = args.ckpt_path
             args = PPOEnsembleParams(**restored)
     best_reward = with_logger(train_and_eval, args)

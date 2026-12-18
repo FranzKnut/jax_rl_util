@@ -11,10 +11,19 @@ root:
     poetry run python jax_rl_util/make_brax_baselines_sweep.py
     poetry run wandb agent <entity>/<project>/<sweep_id>
 
+``--envs``, ``--backends`` and ``--algorithm`` override `PARAMS`, e.g. PPO on the
+envs that train with SAC by default:
+
+    poetry run python jax_rl_util/make_brax_baselines_sweep.py --algorithm ppo \
+        --envs hopper walker2d --backends spring
+
 The seed is fixed in `TRAIN_FNS`, so there is nothing to gain from sweeping
 over seeds here. Trained models are saved per environment and backend under
 ``baselines/trained``, so runs force re-training instead of loading them.
 """
+
+import argparse
+import copy
 
 from jax_rl_util.baselines.brax_baselines import BraxBaselineConfig, train_brax_baseline
 from jax_rl_util.util.logging_util import with_logger
@@ -69,13 +78,27 @@ if __name__ == "__main__":
     if is_trial_run():
         run_trial()
     else:
-        backends = PARAMS["env_config"]["parameters"]["init_kwargs"]["parameters"][
-            "backend"
-        ]["values"]
-        name = f"brax baselines ({', '.join(backends)})"
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--envs", nargs="+", help="Envs to sweep over instead of PARAMS'")
+        parser.add_argument("--backends", nargs="+", help="Backends instead of PARAMS'")
+        parser.add_argument(
+            "--algorithm", choices=["ppo", "sac"], help="Default: each env's algorithm in TRAIN_FNS"
+        )
+        args = parser.parse_known_args()[0]
+        params = copy.deepcopy(PARAMS)
+        env_params = params["env_config"]["parameters"]
+        if args.envs:
+            env_params["env_name"] = {"values": args.envs}
+        if args.backends:
+            env_params["init_kwargs"]["parameters"]["backend"] = {"values": args.backends}
+        if args.algorithm:
+            params["algorithm"] = {"value": args.algorithm}
+        backends = env_params["init_kwargs"]["parameters"]["backend"]["values"]
+        algorithm = f" {args.algorithm.upper()}" if args.algorithm else ""
+        name = f"brax baselines{algorithm} ({', '.join(backends)})"
         create_sweep(
             make_sweep_config(
-                PARAMS,
+                params,
                 BraxBaselineConfig,
                 program=__file__,
                 name=name,

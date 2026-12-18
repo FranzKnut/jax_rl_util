@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 import pickle
 import time
-from typing import Any, NamedTuple, Sequence
+from typing import Any, Literal, NamedTuple, Sequence
 
 from pprint import pprint
 
@@ -77,26 +77,40 @@ jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
 
 @dataclass
 class PPOParams(RLParams):
-    """Parameters for PPO. Shared RL settings are documented in `RLParams`."""
+    """Parameters for PPO. Shared RL settings are documented in `RLParams`.
+
+    Notes
+    -----
+    The defaults follow Brax PPO (``brax.training.agents.ppo``) with the halfcheetah settings of
+    `jax_rl_util.baselines.brax_baselines`: 2048 envs, 8 unrolls of 20 steps per env and update,
+    8 passes in 32 minibatches, clip 0.3, entropy cost 1e-3, gamma 0.95, no gradient clipping,
+    about 50M env steps, stochastic evals on 128 envs. Values and advantages are recomputed
+    in every minibatch with the current critic (``gae_mode="minibatch"``). What remains
+    different from Brax: the obs statistics are updated after the gradient steps (Brax updates
+    them before, so its loss sees other inputs than the rollout policy did), the entropy of the
+    tanh-squashed Normal uses quadrature (Brax a single sample), and the networks (see the
+    trainers). Sweeps before 2026-12-18 ran with other defaults, see `PRE_BRAX_DEFAULTS`.
+    """
 
     project_name: str | None = "PPO-RNN"
     logging: str | None = None
     debug: int = 0
     seed: int = -1
     save_model: bool = False
-    deterministic_eval: bool = True
+    deterministic_eval: bool = False  # Brax' default
     measure_time: bool = False
 
     # Env settings
     env_params: EnvironmentConfig = field(
         default_factory=lambda: EnvironmentConfig(
-            env_name="ant",
-            init_kwargs={"backend": "mjx"},
-            batch_size=128,
+            env_name="halfcheetah",
+            init_kwargs={"backend": "spring"},
+            batch_size=2048,
         )
     )
-    normalize_obs: bool = False
+    normalize_obs: bool = True
     normalize_gae: bool = True
+    gamma: float = 0.95
 
     # Model Settings
     model: str = "CTRNN"
@@ -105,19 +119,23 @@ class PPOParams(RLParams):
     act_dist_name: str = "normal"
 
     # Training Settings
-    patience: int = 400
-    eval_every: int = 1
-    eval_steps: int = 5000
-    collect_steps: int = 100
-    rollout_horizon: int = 20
+    episodes: int = 153  # 153 updates x 2048 envs x 160 steps = 50M env steps
+    patience: int = 0
+    eval_every: int = 8  # Brax' halfcheetah run evaluates 20 times in about 150 updates
+    eval_steps: int = 1000  # The eval reward is the first episode's, as in Brax
+    eval_batch_size: int = 128
+    # Env steps per env and update. Brax collects batch_size * num_minibatches / num_envs
+    # unrolls of unroll_length steps, for halfcheetah 512 * 32 / 2048 = 8 unrolls of 20.
+    collect_steps: int = 160
+    rollout_horizon: int = 20  # Brax' unroll_length
     train_batch_size: int = 512
     update_steps: int = 1
     # Passes over the rollout per update, as Brax' num_updates_per_batch. Each pass shuffles
     # the rollout's windows of rollout_horizon steps into num_minibatches minibatches.
     # With num_minibatches=None, the legacy mode: update_epochs gradient steps, each on
     # train_batch_size windows sampled with replacement.
-    update_epochs: int = 4
-    num_minibatches: int | None = 4
+    update_epochs: int = 8
+    num_minibatches: int | None = 32
     fixed_env_rng: bool = False
 
     # Optimization settings
@@ -128,9 +146,16 @@ class PPOParams(RLParams):
         )
     )
     gae_lambda: float = 0.95
-    clip_eps: float = 0.2
-    clip_value: bool = True  # Clip value updates to clip_eps around the rollout value
-    ent_coef: float = 0e-5
+    # "minibatch": as Brax, recompute values, value targets and advantages in every minibatch
+    # with the current critic, within each window and bootstrapped from the value of the step
+    # after it. The advantages are A_t = r_t + gamma * vs_{t+1} - V(s_t), vs the lambda-returns.
+    # "rollout": GAE once per rollout over collect_steps, with the critic that collected it.
+    # The legacy buffer mode (num_minibatches=None) always uses "rollout".
+    gae_mode: Literal["minibatch", "rollout"] = "minibatch"
+    reward_scaling: float = 1.0  # Factor on the learned reward, as Brax' reward_scaling
+    clip_eps: float = 0.3
+    clip_value: bool = False  # Clip value updates to clip_eps around the rollout value
+    ent_coef: float = 1e-3
     vf_coef: float = 0.5
     anneal_ent: bool = False
     # Target KL for Brax' adaptive learning rate: after each minibatch the learning rate
@@ -147,6 +172,56 @@ class PPOParams(RLParams):
     cons_config: WeightConsolidationConfig = field(default_factory=WeightConsolidationConfig)
     cons_factor: float = 0.0  # Weight of the consolidation loss, 0 only tracks the state
     cons_update: bool = True  # Update the state during training, False keeps it fixed
+
+
+# PPOParams defaults before they followed Brax (2026-12-18). Sweep scripts pin them, so their
+# spaces keep training as the sweeps that already ran.
+PRE_BRAX_DEFAULTS = {
+    "deterministic_eval": True,
+    "env_params.env_name": "ant",
+    "env_params.init_kwargs": {"backend": "mjx"},
+    "env_params.batch_size": 128,
+    "normalize_obs": False,
+    "gamma": 0.99,
+    "episodes": 1000,
+    "patience": 400,
+    "eval_every": 1,
+    "eval_steps": 5000,
+    "eval_batch_size": 10,
+    "collect_steps": 100,
+    "rollout_horizon": 20,
+    "update_epochs": 4,
+    "num_minibatches": 4,
+    "gae_mode": "rollout",
+    "reward_scaling": 1.0,
+    "clip_eps": 0.2,
+    "clip_value": True,
+    "ent_coef": 0.0,
+}
+
+# Fields added since, with the value that reproduces older checkpoints' training when they
+# are resumed (their hparams.json lacks them)
+RESUME_DEFAULTS = {"gae_mode": "rollout", "reward_scaling": 1.0}
+
+
+def apply_resume_defaults(config_dict: dict, config_cls: type) -> dict:
+    """Fill fields missing from a restored config with the values older runs trained with.
+
+    Parameters
+    ----------
+    config_dict : dict
+        Restored hyperparameters, e.g. from a checkpoint's hparams.json.
+    config_cls : type
+        Config class to restore. Its ``EXTRA_RESUME_DEFAULTS`` (if any) add to
+        `RESUME_DEFAULTS`.
+
+    Returns
+    -------
+    dict
+        The config with the missing fields filled in.
+    """
+    defaults = {**RESUME_DEFAULTS, **getattr(config_cls, "EXTRA_RESUME_DEFAULTS", {})}
+    return {**defaults, **config_dict}
 
 
 def normalize_legacy_optimizer_config(config_dict: dict) -> dict:
@@ -573,6 +648,54 @@ def calculate_gae(transitions, values, last_val, gamma=0.99, gae_lambda=0.95):
     return advantages, advantages + transitions.value
 
 
+def calculate_gae_brax(rewards, values, bootstrap_value, dones, truncated, gamma, gae_lambda):
+    """
+    Compute value targets and advantages as Brax' ``compute_gae``.
+
+    Parameters
+    ----------
+    rewards, values, dones, truncated : jax.Array
+        Time major arrays of shape (T, B). ``dones`` marks steps that end an episode,
+        ``truncated`` those of them that hit the time limit.
+    bootstrap_value : jax.Array
+        Value of the state after the last step, shape (B,).
+    gamma, gae_lambda : float
+        Discount and GAE lambda.
+
+    Returns
+    -------
+    vs : jax.Array
+        Lambda-returns, the value targets.
+    advantages : jax.Array
+        ``r_t + gamma * vs_{t+1} - V(s_t)``, zero on truncated steps.
+
+    Notes
+    -----
+    With ``delta_t = r_t + gamma * V(s_{t+1}) - V(s_t)``, the lambda-return is
+    ``vs_t = V(s_t) + sum_k (gamma * lambda)^k delta_{t+k}``. Unlike GAE (``vs_t - V(s_t)``),
+    the advantage uses the next lambda-return, as IMPALA. A terminal step doesn't bootstrap,
+    a truncated one is masked, since the state it ended in isn't available after the reset.
+    """
+    dones = dones.astype(values.dtype)
+    truncation_mask = 1 - truncated.astype(values.dtype)
+    termination = dones * truncation_mask
+    values_t_plus_1 = jnp.concatenate([values[1:], bootstrap_value[None]], axis=0)
+    deltas = (rewards + gamma * (1 - termination) * values_t_plus_1 - values) * truncation_mask
+
+    def _step(acc, xs):
+        mask, delta, term = xs
+        acc = delta + gamma * (1 - term) * mask * gae_lambda * acc
+        return acc, acc
+
+    _, vs_minus_v = jax.lax.scan(
+        _step, jnp.zeros_like(bootstrap_value), (truncation_mask, deltas, termination), reverse=True
+    )
+    vs = vs_minus_v + values
+    vs_t_plus_1 = jnp.concatenate([vs[1:], bootstrap_value[None]], axis=0)
+    advantages = (rewards + gamma * (1 - termination) * vs_t_plus_1 - values) * truncation_mask
+    return jax.lax.stop_gradient(vs), jax.lax.stop_gradient(advantages)
+
+
 def adaptive_kl_lr_factor(opt_state, kl, desired_kl, min_factor=1e-2, max_factor=10.0):
     """
     Adapt the learning rate to a target KL, as Brax' ``adaptive_kl_learning_rate``.
@@ -781,6 +904,7 @@ def make_train(
             network_params, restored_cons = network_params
         if restored_cfg:
             restored_cfg = normalize_legacy_optimizer_config(restored_cfg)
+            restored_cfg = apply_resume_defaults(restored_cfg, type(config))
             if "ckpt_path" not in restored_cfg:
                 restored_cfg["ckpt_path"] = config.ckpt_path
             config = type(config).from_dict(restored_cfg, drop_extra_fields=True)
@@ -813,6 +937,10 @@ def make_train(
         optimizer_config = config.optimizer_params
         if isinstance(optimizer_config, dict):
             optimizer_config = OptimizerConfig(**optimizer_config)
+        if config.gae_mode not in ("minibatch", "rollout"):
+            raise ValueError(f"Unknown gae_mode {config.gae_mode!r}.")
+        # The legacy buffer mode samples windows without the bootstrap step
+        minibatch_gae = config.gae_mode == "minibatch" and bool(config.num_minibatches)
         tx = make_optimizer_for_model(config.model.lower(), optimizer_config)
         if hasattr(network, "param_labels"):
             # set_to_zero also keeps weight decay off frozen params
@@ -1112,17 +1240,38 @@ def make_train(
             )
 
             # Learn from the processed reward, log the raw one
-            gae, val = calculate_gae(
-                traj_batch._replace(reward=_process_reward(traj_batch.reward, _normalizer_state)),
-                traj_batch.value,
-                _last_val[0],
-                config.gamma,
-                config.gae_lambda,
+            learn_reward = (
+                _process_reward(traj_batch.reward, _normalizer_state) * config.reward_scaling
             )
+            if minibatch_gae:
+                # The loss computes targets and advantages. Append the inputs of the step after
+                # the rollout, so that the last window can bootstrap from its value.
+                next_step = jax.tree.map(lambda a: jnp.zeros_like(a[0]), traj_batch)._replace(
+                    obs=env_state.obs,
+                    prev_action=re_action,
+                    prev_reward=env_state.reward,
+                    prev_done=env_state.done,
+                    hidden=hstate,
+                )
+                rollout = jax.tree.map(
+                    lambda a, b: jnp.concatenate([a, b[None]]),
+                    traj_batch._replace(reward=learn_reward),
+                    next_step,
+                )
+                gae = val = jnp.zeros(rollout.done.shape)  # Unused placeholders
+            else:
+                gae, val = calculate_gae(
+                    traj_batch._replace(reward=learn_reward),
+                    traj_batch.value,
+                    _last_val[0],
+                    config.gamma,
+                    config.gae_lambda,
+                )
+                rollout = traj_batch
 
             # Swap axes to make batch major
             batch_major = jax.tree_util.tree_map(
-                lambda x: jnp.swapaxes(x, 0, 1), (traj_batch, gae, val)
+                lambda x: jnp.swapaxes(x, 0, 1), (rollout, gae, val)
             )
             if not config.num_minibatches:
                 # Add to buffer
@@ -1157,6 +1306,33 @@ def make_train(
                             rngs={"default": rng},
                         )
                         log_prob = raw_log_prob(pi, transition.action)
+                        try:
+                            entropy = pi.entropy()
+                        except NotImplementedError:
+                            # Transformed dists with non-constant Jacobian
+                            entropy = pi.distribution.entropy()
+
+                        if minibatch_gae:
+                            # Targets and advantages from the current critic, as in Brax. The
+                            # window's last step only provides the bootstrap value.
+                            H = config.rollout_horizon
+                            # Some critics output a trailing axis of size 1
+                            v_hat = v_hat.reshape(transition.done.shape)
+                            transition = transition._replace(
+                                value=transition.value.reshape(transition.done.shape)
+                            )
+                            values = jax.lax.stop_gradient(v_hat)
+                            _val, _gae = calculate_gae_brax(
+                                transition.reward[:H].reshape(values[:H].shape),
+                                values[:H],
+                                values[H],
+                                transition.done[:H],
+                                transition.truncated[:H],
+                                config.gamma,
+                                config.gae_lambda,
+                            )
+                            transition = jax.tree.map(lambda a: a[:H], transition)
+                            v_hat, log_prob, entropy = v_hat[:H], log_prob[:H], entropy[:H]
 
                         # CALCULATE VALUE LOSS
                         value_losses = jnp.square(_val - v_hat)
@@ -1190,11 +1366,6 @@ def make_train(
                         loss_actor = -jnp.minimum(loss_actor1, loss_actor2).mean()
                         total_loss = loss_actor + config.vf_coef * value_loss
 
-                        try:
-                            entropy = pi.entropy()
-                        except NotImplementedError:
-                            # Transformed dists with non-constant Jacobian
-                            entropy = pi.distribution.entropy()
                         if entropy.ndim > transition.done.ndim:
                             # Joint entropy of independent action dims
                             entropy = entropy.sum(axis=-1)
@@ -1297,13 +1468,19 @@ def make_train(
                 return update_state, loss_info
 
             if config.num_minibatches:
-                # Cut the batch major rollout (B, T, ...) into windows (B * T / H, H, ...)
-                windows = jax.tree.map(
-                    lambda x: x.reshape(
-                        -1, config.rollout_horizon, *x.shape[2:]
-                    ),
-                    batch_major,
-                )
+                H = config.rollout_horizon
+                if minibatch_gae:
+                    # Windows of H + 1 steps (B * T / H, H + 1, ...). The last step is the next
+                    # window's first, or the step after the rollout, for the bootstrap value.
+                    idx = np.arange(config.collect_steps // H)[:, None] * H + np.arange(H + 1)
+                    windows = jax.tree.map(
+                        lambda x: x[:, idx].reshape(-1, H + 1, *x.shape[2:]), batch_major
+                    )
+                else:
+                    # Cut the batch major rollout (B, T, ...) into windows (B * T / H, H, ...)
+                    windows = jax.tree.map(
+                        lambda x: x.reshape(-1, H, *x.shape[2:]), batch_major
+                    )
                 n_windows = jax.tree.leaves(windows)[0].shape[0]
 
             update_state = (train_state, rng)
@@ -1610,6 +1787,7 @@ if __name__ == "__main__":
         restored = restore_config(hparams.ckpt_path)
         if restored:
             restored = normalize_legacy_optimizer_config(restored)
+            restored = apply_resume_defaults(restored, PPOParams)
             restored["restore_from"] = hparams.ckpt_path
             hparams = PPOParams(**restored)
     best_reward = with_logger(train_and_eval, hparams)

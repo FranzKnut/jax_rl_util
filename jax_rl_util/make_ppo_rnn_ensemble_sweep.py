@@ -29,6 +29,11 @@ Spaces:
   memoryless control for BPTT, LRU and LRC. Evals every 20 updates.
 - ``envs``: 32 envs x 100 steps vs 256 envs x 20 steps per update, at the
   same total of about 9.6M env steps. Two sweeps, one per env count.
+- ``brax``: all envs with the Brax-like `PPOEnsembleParams` defaults
+  (2048 envs x 160 steps per update, 153 updates or about 50M env steps,
+  8 epochs x 32 minibatches, values and GAE recomputed per minibatch,
+  separate 5x256 MLP critic). Doesn't build on ``main``, which pins the
+  defaults from before 2026-12-18. The MLP actor is closest to Brax PPO.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -38,7 +43,11 @@ import argparse
 import dataclasses
 from dataclasses import replace
 
-from jax_rl_util.baselines.ppo_rnn_ensemble import PPOEnsembleParams, train_and_eval
+from jax_rl_util.baselines.ppo_rnn_ensemble import (
+    PRE_BRAX_DEFAULTS,
+    PPOEnsembleParams,
+    train_and_eval,
+)
 from jax_rl_util.util.logging_util import with_logger
 from jax_rl_util.util.sweeping import (
     Space,
@@ -63,6 +72,9 @@ GAMMA_PER_ENV = {
 
 MAIN = Space(
     {
+        # The PPOEnsembleParams defaults these spaces ran with. Since 2026-12-18 the defaults
+        # follow Brax PPO; drop this line in a new space to train with those.
+        **{k: fixed(v) for k, v in PRE_BRAX_DEFAULTS.items()},
         # Training
         "debug": fixed(False),
         "seed": grid(1, 2),
@@ -98,6 +110,37 @@ MAIN = Space(
     metric="best_eval_reward",
     goal="maximize",
     runs_per_agent=2,  # Runs take up to 7 h; GPU jobs get 24 h
+)
+
+# Brax-like PPOEnsembleParams defaults; only what differs per run or from the defaults is set
+BRAX = Space(
+    {
+        # Training
+        "debug": fixed(False),
+        "seed": grid(1, 2),
+        # Logging
+        "log_code": fixed(False),
+        "save_model": fixed(True),
+        # Environment
+        "env_params.env_name": grid(
+            "hopper", "halfcheetah", "ant", "humanoid", "walker2d"
+        ),
+        "env_params.max_ep_length": fixed(1000),
+        # Same as the defaults, set in case the sweep replaces env_params as a whole
+        "env_params.batch_size": fixed(2048),
+        "env_params.init_kwargs": fixed({"backend": "spring"}),
+        # RNN ensemble, the same size as in main
+        "train_encoder": fixed(False),
+        "model_config.model_name": grid("mlp", "bptt", "lru", "lrc"),
+        "model_config.hidden_size": fixed(32),
+        "model_config.num_layers": fixed(2),
+        "model_config.num_modules": fixed(5),
+        # Consolidation, tracked for finetuning; training ignores it while cons_factor=0
+        "cons_config.cons_type": fixed("ewc"),
+    },
+    metric="best_eval_reward",
+    goal="maximize",
+    runs_per_agent=1,  # Run time with 2048 envs not measured yet
 )
 
 
@@ -197,6 +240,8 @@ SPACES = {
     ),
 }
 
+SPACES["brax"] = BRAX
+
 SWEEP_NAMES = {
     "main": "PPO ensemble",
     "lrc": "PPO ensemble LRC ablation",
@@ -204,6 +249,7 @@ SWEEP_NAMES = {
     "arch": "PPO ensemble MLP vs RNN actor x wide critic",
     "pomdp": "PPO ensemble POMDP (positions only), MLP vs RNNs",
     "envs": "PPO ensemble parallel envs",
+    "brax": "PPO ensemble, Brax-like defaults",
 }
 
 

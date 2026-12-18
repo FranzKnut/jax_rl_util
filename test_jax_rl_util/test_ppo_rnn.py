@@ -6,7 +6,13 @@ import unittest
 import numpy as np
 from jax_rtrl.models.consolidation import WeightConsolidationConfig
 
-from jax_rl_util.baselines.ppo_rnn import PPOParams, has_saved_cons_state, train_and_eval
+from jax_rl_util.baselines.ppo_rnn import (
+    PPOParams,
+    apply_resume_defaults,
+    calculate_gae_brax,
+    has_saved_cons_state,
+    train_and_eval,
+)
 from jax_rl_util.envs import EnvironmentConfig
 
 
@@ -30,8 +36,64 @@ class TestPPORNNIntegration(unittest.TestCase):
         )
 
     def test_train_smoke(self):
-        reward = train_and_eval(self._config(num_minibatches=2, update_epochs=2))
+        for gae_mode in ("minibatch", "rollout"):
+            with self.subTest(gae_mode=gae_mode):
+                reward = train_and_eval(
+                    self._config(num_minibatches=2, update_epochs=2, gae_mode=gae_mode)
+                )
+                self.assertTrue(np.isfinite(float(reward)))
+
+    def test_train_smoke_brax_defaults(self):
+        """The Brax defaults on a small brax env, with windows spanning episode ends."""
+        cfg = PPOParams(
+            logging=None,
+            seed=0,
+            episodes=2,
+            eval_every=1,
+            eval_steps=30,
+            eval_batch_size=2,
+            collect_steps=40,
+            num_minibatches=4,
+            model="GRU",
+            num_units=8,
+            env_params=EnvironmentConfig(
+                env_name="hopper", init_kwargs={"backend": "spring"}, batch_size=4, max_ep_length=30
+            ),
+        )
+        self.assertEqual(cfg.gae_mode, "minibatch")
+        reward = train_and_eval(cfg)
         self.assertTrue(np.isfinite(float(reward)))
+
+    def test_gae_matches_brax(self):
+        """calculate_gae_brax must equal Brax' compute_gae on the same data."""
+        from brax.training.agents.ppo.losses import compute_gae
+
+        rng = np.random.default_rng(0)
+        T, B = 12, 5
+        rewards = rng.normal(size=(T, B)).astype(np.float32)
+        values = rng.normal(size=(T, B)).astype(np.float32)
+        bootstrap = rng.normal(size=(B,)).astype(np.float32)
+        dones = (rng.random((T, B)) < 0.2).astype(np.float32)
+        truncated = dones * (rng.random((T, B)) < 0.5)
+        vs, adv = calculate_gae_brax(rewards, values, bootstrap, dones, truncated, 0.97, 0.9)
+        vs_b, adv_b = compute_gae(
+            truncation=truncated,
+            termination=dones * (1 - truncated),
+            rewards=rewards,
+            values=values,
+            bootstrap_value=bootstrap,
+            lambda_=0.9,
+            discount=0.97,
+        )
+        np.testing.assert_allclose(vs, vs_b, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(adv, adv_b, rtol=1e-5, atol=1e-5)
+
+    def test_resume_defaults(self):
+        """Configs restored without the new fields train as before."""
+        restored = apply_resume_defaults({"clip_eps": 0.2}, PPOParams)
+        self.assertEqual(restored["gae_mode"], "rollout")
+        self.assertEqual(restored["clip_eps"], 0.2)
+        self.assertEqual(apply_resume_defaults({"gae_mode": "minibatch"}, PPOParams)["gae_mode"], "minibatch")
 
     def test_train_smoke_adaptive_kl(self):
         reward = train_and_eval(self._config(num_minibatches=2, desired_kl=0.01))

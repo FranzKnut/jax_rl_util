@@ -483,6 +483,9 @@ class RandomizedAutoResetWrapper(Wrapper):
         state = self.env.step(state, action, **kwargs)
         done = state.done
         reward = state.reward
+        # The reset state's info has truncation 0, but the flag belongs to the step that just
+        # ended. Without it, learners treat every time limit as a terminal state.
+        truncation = state.info.get("truncation")
         rng, _rng = jrandom.split(state.info["rng"])
 
         def _reset():
@@ -501,6 +504,8 @@ class RandomizedAutoResetWrapper(Wrapper):
                 "If this error is due to a GymJaxWrapper, try using a batch_size of 1."
             ) from e
 
+        if truncation is not None:
+            state.info["truncation"] = truncation
         return state.replace(done=done, reward=reward)
 
 

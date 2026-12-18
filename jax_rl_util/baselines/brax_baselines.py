@@ -62,6 +62,9 @@ class BraxBaselineConfig(LoggableConfig):
     num_evals: int | None = (
         None  # If None, use default number of evaluations for the environment
     )
+    # "ppo" or "sac". None uses the env's algorithm in TRAIN_FNS. "ppo" also works for the envs
+    # trained with SAC by default (hopper, walker2d), with the settings in PPO_TRAIN_FNS.
+    algorithm: str | None = None
 
 
 # We determined some reasonable hyperparameters offline and share them here.
@@ -264,6 +267,65 @@ TRAIN_FNS = {
     ),
 }
 
+# PPO settings for the envs that TRAIN_FNS trains with SAC. Brax has no tuned PPO settings for
+# them, so these are untuned: the halfcheetah settings above (which the PPOParams defaults
+# follow too, for a like-for-like comparison), with the discount of the SAC runs and of our
+# PPO sweeps (make_ppo_rnn_ensemble_sweep.GAMMA_PER_ENV).
+PPO_TRAIN_FNS = {
+    env_name: functools.partial(
+        ppo.train,
+        num_timesteps=50_000_000,
+        num_evals=20,
+        reward_scaling=1,
+        episode_length=1000,
+        normalize_observations=True,
+        action_repeat=1,
+        unroll_length=20,
+        num_minibatches=32,
+        num_updates_per_batch=8,
+        discounting=0.997,
+        learning_rate=3e-4,
+        entropy_cost=0.001,
+        num_envs=2048,
+        batch_size=512,
+        seed=1,
+    )
+    for env_name in ("hopper", "walker2d")
+}
+
+
+def _algorithm_of(train_fn: functools.partial) -> str:
+    """Name of the brax agent module a training function comes from, e.g. "ppo"."""
+    return train_fn.func.__module__.split(".")[-2]
+
+
+def get_train_fn(
+    env_name: str, algorithm: str | None = None, default: functools.partial | None = None
+) -> functools.partial:
+    """Get the training function for an env.
+
+    Parameters
+    ----------
+    env_name : str
+        Name of the env.
+    algorithm : str, optional
+        "ppo" or "sac". None uses the env's entry in TRAIN_FNS.
+    default : functools.partial, optional
+        Training function for envs without an entry in TRAIN_FNS, default ``ppo.train``.
+
+    Returns
+    -------
+    functools.partial
+        The training function with the env's settings.
+    """
+    train_fn = TRAIN_FNS.get(env_name, default or functools.partial(ppo.train))
+    if algorithm is None or _algorithm_of(train_fn) == algorithm:
+        return train_fn
+    if algorithm == "ppo" and env_name in PPO_TRAIN_FNS:
+        return PPO_TRAIN_FNS[env_name]
+    raise ValueError(f"No {algorithm} settings for {env_name}.")
+
+
 MAX_YS = {
     "ant": 8000,
     "halfcheetah": 8000,
@@ -277,14 +339,14 @@ MAX_YS = {
 MIN_YS = {"reacher": -100, "pusher": -150}
 
 
-def load_brax_model(path, env_name: str, obs_size: int, act_size: int):
-    """Load a trained model from given path."""
+def load_brax_model(path, env_name: str, obs_size: int, act_size: int, algorithm: str | None = None):
+    """Load a trained model from given path, see `get_train_fn` for ``algorithm``."""
     params = model.load_params(path)
 
     def normalize(x, y):
         return x  # noqa
 
-    _train_fn = TRAIN_FNS.get(env_name, functools.partial(ppo.train))
+    _train_fn = get_train_fn(env_name, algorithm)
 
     if _train_fn.keywords.get("normalize_observations", False):
         normalize = acme.running_statistics.normalize  # noqa
@@ -313,8 +375,9 @@ def eval_baseline(
     env_config,
     path: str,
     steps=10000,
+    algorithm: str | None = None,
 ):
-    """Evaluate a baseline model on the given environment."""
+    """Evaluate a baseline model on the given environment, see `get_train_fn` for ``algorithm``."""
     # create an env with auto-reset
     env = make_wrapped_env(env_config)[0]
     jit_env_reset = jax.jit(env.reset)
@@ -322,7 +385,7 @@ def eval_baseline(
     rng = jax.random.PRNGKey(seed=1)
     state = jit_env_reset(seed=rng)
     jit_inference_fn = load_brax_model(
-        path, env_config.env_name, env.observation_size, env.action_size
+        path, env_config.env_name, env.observation_size, env.action_size, algorithm
     )
 
     print(f"Running {steps} steps of {env_config.env_name} environment")
@@ -369,7 +432,11 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
     model_filename = file_dir + f"/trained/{env.package_name}"
     if env.package_name == "brax":
         model_filename += f"/{config.env_config.init_kwargs.get('backend')}"
-    model_filename += f"/{env_name}.ckpt"
+    if config.algorithm is not None and config.algorithm != _algorithm_of(get_train_fn(env_name)):
+        # Keep the policy of the env's default algorithm
+        model_filename += f"/{env_name}_{config.algorithm}.ckpt"
+    else:
+        model_filename += f"/{env_name}.ckpt"
 
     wrap_env_fn = None
     ppo_config = {
@@ -394,9 +461,7 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
             )
         # TODO: allow sac training for mujoco_playground envs
         ppo_config = brax_ppo_config(env_name)
-    algorithm = TRAIN_FNS.get(
-        env_name, functools.partial(ppo.train)
-    ).func.__module__.split(".")[-2]
+    algorithm = _algorithm_of(get_train_fn(env_name, config.algorithm))
     network_factory = (
         ppo.ppo_networks.make_ppo_networks
         if algorithm == "ppo"
@@ -409,11 +474,11 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
         )
         del ppo_config["network_factory"]
 
-    _train_fn = TRAIN_FNS.get(
-        env_name, functools.partial(ppo.train, **dict(ppo_config))
+    _train_fn = get_train_fn(
+        env_name, config.algorithm, default=functools.partial(ppo.train, **dict(ppo_config))
     )
 
-    algorithm = _train_fn.func.__module__.split(".")[-2]
+    algorithm = _algorithm_of(_train_fn)
 
     # Set num_timesteps in _train_fn if specified in config
     if config.num_timesteps is not None:
@@ -451,7 +516,7 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
         print(f"Saved model to {model_filename}")
 
     avg_reward, states = eval_baseline(
-        config.env_config, model_filename, steps=config.eval_steps
+        config.env_config, model_filename, steps=config.eval_steps, algorithm=config.algorithm
     )
     print(f"average reward: {avg_reward}")
     # Log before rendering, so a render failure can't lose the result

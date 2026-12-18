@@ -465,8 +465,13 @@ class WandbLogger(DummyLogger):
 
     @override
     def flush(self):
-        """Flush the logs."""
-        wandb.Api().flush()
+        """Flush the logs.
+
+        Nothing to do: ``run.log`` already sends in the background. This used to call
+        ``wandb.Api().flush()``, which only clears a fresh Api object's cache but checks the
+        login on every call. That check timed out under load and killed 48 runs of sweep
+        80l0zj6o at once.
+        """
 
     @override
     def finalize(self, ret_code: int = 0, all_param_norms: dict = None, x_vals=None):

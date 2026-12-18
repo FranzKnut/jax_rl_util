@@ -9,11 +9,13 @@ program (``--trial``), so create the sweep and start agents from the repo root:
     poetry run wandb agent <entity>/<project>/<sweep_id>
 """
 
-from jax_rl_util.baselines.ppo_rnn import PPOParams, train_and_eval
+from jax_rl_util.baselines.ppo_rnn import PRE_BRAX_DEFAULTS, PPOParams, train_and_eval
 from jax_rl_util.util.logging_util import with_logger
 from jax_rl_util.util.sweeping import create_sweep, is_trial_run, make_sweep_config
 
 PARAMS = {
+    # The PPOParams defaults this sweep ran with. Since 2026-12-18 the defaults follow Brax PPO.
+    **{k: {"value": v} for k, v in PRE_BRAX_DEFAULTS.items() if not k.startswith("env_params.")},
     # Training
     "debug": {"value": False},
     "seed": {"values": [1, 2, 3, 4, 5]},
@@ -34,6 +36,7 @@ PARAMS = {
             },
             "max_ep_length": {"value": 1000},
             "batch_size": {"value": 32},
+            "init_kwargs": {"value": PRE_BRAX_DEFAULTS["env_params.init_kwargs"]},
             "obs_mask": {"value": None},
         }
     },
