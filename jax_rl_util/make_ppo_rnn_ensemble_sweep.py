@@ -41,13 +41,11 @@ Spaces:
   steps of memory (velocities from differences); velocities only needs to
   integrate over the whole episode.
 - ``match_brax``, ``match_brax_4x32``: why the MLP trails Brax PPO on hopper.
-  Obs statistics updated after vs before the gradient steps (Brax: before),
-  with the 5x(2x32) ensemble actor and with Brax' single 4x32 MLP. Two
-  spaces, since a grid can't pair num_modules with num_layers. Reference:
+  The 5x(2x32) ensemble actor and Brax' single 4x32 MLP, as two spaces,
+  since a grid can't pair num_modules with num_layers. Reference:
   ``make_brax_baselines_sweep.py --algorithm ppo --seeds 1 2 3``.
-- ``match_brax_no_cap``: ``match_brax_4x32`` with the obs statistics updated
-  before the gradient steps and Brax' sigma, softplus + 1e-3, in place of the
-  default bounded by 1.
+- ``match_brax_no_cap``: ``match_brax_4x32`` with Brax' sigma, softplus + 1e-3,
+  in place of the default bounded by 1.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -284,7 +282,6 @@ SPACES["match_brax"] = dataclasses.replace(
     params=BRAX.params
     | {
         "seed": grid(1, 2, 3),
-        "obs_stats_update": grid("after", "before"),
         "env_params.env_name": grid("hopper", "halfcheetah"),
         "model_config.model_name": fixed("mlp"),
     },
@@ -299,7 +296,6 @@ SPACES["match_brax_no_cap"] = dataclasses.replace(
     SPACES["match_brax_4x32"],
     params=SPACES["match_brax_4x32"].params
     | {
-        "obs_stats_update": fixed("before"),
         "model_config.dist_scale_bounds": fixed(1e-3),  # A number: softplus + floor
     },
     runs_per_agent=3,

@@ -86,11 +86,8 @@ class PPOParams(RLParams):
     8 passes in 32 minibatches, clip 0.3, entropy cost 1e-3, gamma 0.95, no gradient clipping,
     about 50M env steps, stochastic evals on 128 envs. Values and advantages are recomputed
     in every minibatch with the current critic (``gae_mode="minibatch"``). What remains
-    different from Brax: the obs statistics are updated after the gradient steps (Brax updates
-    them before, so its loss sees other inputs than the rollout policy did; set
-    ``obs_stats_update="before"`` for that), the entropy of the
-    tanh-squashed Normal uses quadrature (Brax a single sample), and the networks (see the
-    trainers). Sweeps before 2026-12-18 ran with other defaults, see `PRE_BRAX_DEFAULTS`.
+    different from Brax: the entropy of the tanh-squashed Normal uses quadrature (Brax a
+    single sample), and the networks (see the trainers). Sweeps before 2026-12-18 ran with other defaults, see `PRE_BRAX_DEFAULTS`.
     """
 
     project_name: str | None = "PPO-RNN"
@@ -110,8 +107,6 @@ class PPOParams(RLParams):
         )
     )
     normalize_obs: bool = True
-    # When a rollout enters the obs statistics: "before" (Brax) or "after" its gradient steps
-    obs_stats_update: Literal["after", "before"] = "after"
     normalize_gae: bool = True
     gamma: float = 0.95
 
@@ -206,9 +201,14 @@ PRE_BRAX_DEFAULTS = {
 # are resumed (their hparams.json lacks them)
 RESUME_DEFAULTS = {"gae_mode": "rollout", "reward_scaling": 1.0}
 
+# Fields that checkpoints may have saved but that no longer exist
+REMOVED_FIELDS = ("obs_stats_update",)
+
 
 def apply_resume_defaults(config_dict: dict, config_cls: type) -> dict:
     """Fill fields missing from a restored config with the values older runs trained with.
+
+    Also drops `REMOVED_FIELDS`.
 
     Parameters
     ----------
@@ -221,10 +221,10 @@ def apply_resume_defaults(config_dict: dict, config_cls: type) -> dict:
     Returns
     -------
     dict
-        The config with the missing fields filled in.
+        The config with the missing fields filled in and removed fields dropped.
     """
     defaults = {**RESUME_DEFAULTS, **getattr(config_cls, "EXTRA_RESUME_DEFAULTS", {})}
-    return {**defaults, **config_dict}
+    return {k: v for k, v in {**defaults, **config_dict}.items() if k not in REMOVED_FIELDS}
 
 
 def normalize_legacy_optimizer_config(config_dict: dict) -> dict:
@@ -1272,14 +1272,12 @@ def make_train(
                 )
                 rollout = traj_batch
 
-            def _update_obs_statistics(state):
-                return {
-                    **state,
-                    "obs": running_statistics.update(state["obs"], traj_batch.obs),
+            # Before the gradient steps, as in Brax
+            if config.normalize_obs:
+                _normalizer_state = {
+                    **_normalizer_state,
+                    "obs": running_statistics.update(_normalizer_state["obs"], traj_batch.obs),
                 }
-
-            if config.normalize_obs and config.obs_stats_update == "before":
-                _normalizer_state = _update_obs_statistics(_normalizer_state)
 
             # Swap axes to make batch major
             batch_major = jax.tree_util.tree_map(
@@ -1514,9 +1512,6 @@ def make_train(
                     train_state.cons_state.reg_strength
                 )
 
-            # UPDATE NORMALIZER
-            if config.normalize_obs and config.obs_stats_update == "after":
-                _normalizer_state = _update_obs_statistics(_normalizer_state)
             _normalizer_state = _update_reward_statistics(
                 _normalizer_state, traj_batch.reward, traj_batch.done
             )

@@ -44,36 +44,25 @@ class TestPPORNNIntegration(unittest.TestCase):
                 self.assertTrue(np.isfinite(float(reward)))
 
     def test_train_smoke_brax_defaults(self):
-        """
-        The Brax defaults on a small brax env, with windows spanning episode ends.
-
-        Protects against ``obs_stats_update`` breaking training or being ignored.
-        """
-        rewards = []
-        for obs_stats_update in ("after", "before"):
-            cfg = PPOParams(
-                logging=None,
-                seed=0,
-                episodes=2,
-                eval_every=1,
-                eval_steps=30,
-                eval_batch_size=2,
-                collect_steps=40,
-                num_minibatches=4,
-                obs_stats_update=obs_stats_update,
-                model="GRU",
-                num_units=8,
-                env_params=EnvironmentConfig(
-                    env_name="hopper",
-                    init_kwargs={"backend": "spring"},
-                    batch_size=4,
-                    max_ep_length=30,
-                ),
-            )
-            self.assertEqual(cfg.gae_mode, "minibatch")
-            rewards.append(float(train_and_eval(cfg)))
-        self.assertTrue(np.isfinite(rewards).all())
-        self.assertNotEqual(*rewards)
+        """The Brax defaults on a small brax env, with windows spanning episode ends."""
+        cfg = PPOParams(
+            logging=None,
+            seed=0,
+            episodes=2,
+            eval_every=1,
+            eval_steps=30,
+            eval_batch_size=2,
+            collect_steps=40,
+            num_minibatches=4,
+            model="GRU",
+            num_units=8,
+            env_params=EnvironmentConfig(
+                env_name="hopper", init_kwargs={"backend": "spring"}, batch_size=4, max_ep_length=30
+            ),
+        )
+        self.assertEqual(cfg.gae_mode, "minibatch")
+        reward = train_and_eval(cfg)
+        self.assertTrue(np.isfinite(float(reward)))
 
     def test_gae_matches_brax(self):
         """calculate_gae_brax must equal Brax' compute_gae on the same data."""
