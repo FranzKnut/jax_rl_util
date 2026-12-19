@@ -70,6 +70,7 @@ import argparse
 import dataclasses
 from dataclasses import replace
 
+import gymnax
 from jax_rl_util.baselines.ppo_rnn_ensemble import (
     PRE_BRAX_DEFAULTS,
     PPOEnsembleParams,
@@ -400,6 +401,7 @@ def train_with_env_defaults(hparams, logger):
 
     A named obs_mask from `OBS_MASKS` (``"positions"`` or ``"velocities"``) becomes
     the env's indices. The run's config keeps the name, which is easier to filter by.
+    Gymnax envs don't get the brax backend of the default env params.
 
     Parameters
     ----------
@@ -422,6 +424,10 @@ def train_with_env_defaults(hparams, logger):
             hparams,
             env_params=replace(hparams.env_params, obs_mask=OBS_MASKS[obs_mask][env_name]),
         )
+    if env_name in gymnax.registered_envs:
+        # A sweep's {} can't remove the default brax backend, wandb merges the dicts
+        init_kwargs = {k: v for k, v in hparams.env_params.init_kwargs.items() if k != "backend"}
+        hparams = replace(hparams, env_params=replace(hparams.env_params, init_kwargs=init_kwargs))
     run = getattr(logger, "run", None)
     if run is not None:
         run.config.update({"gamma": gamma}, allow_val_change=True)
