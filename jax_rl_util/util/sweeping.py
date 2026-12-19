@@ -443,7 +443,8 @@ def launch_command(
     """
     if runs_per_agent is not None and runs_per_agent < 1:
         raise ValueError(f"runs_per_agent must be positive, got {runs_per_agent}.")
-    num_jobs = -(-est_runs // (runs_per_agent or 1))
+    # wandb closes a grid only when an agent asks for one run too many
+    num_jobs = est_runs // runs_per_agent + 1 if runs_per_agent else est_runs
     if num_jobs > MAX_QUEUED_JOBS:
         print(
             f"Warning: {num_jobs} jobs exceed the queue limit of {MAX_QUEUED_JOBS}."
@@ -501,9 +502,10 @@ def create_sweep_interactively(
         asked to confirm.
     runs_per_agent : int, optional
         Trials each agent job runs before it exits (``wandb agent --count``).
-        The launch command then starts ``ceil(est_runs / runs_per_agent)``
-        jobs. By default each agent runs until the sweep is done, and one
-        job is started per run.
+        The launch command then starts ``est_runs // runs_per_agent + 1``
+        jobs, so a spare slot lets wandb mark the sweep finished. By default
+        each agent runs until the sweep is done, and one job is started per
+        run.
     sweep_dir : str, optional
         Folder for the sweep's description, created if missing.
     **kwargs
