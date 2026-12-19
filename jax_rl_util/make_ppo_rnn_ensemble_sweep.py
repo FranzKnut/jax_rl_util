@@ -45,6 +45,9 @@ Spaces:
   with the 5x(2x32) ensemble actor and with Brax' single 4x32 MLP. Two
   spaces, since a grid can't pair num_modules with num_layers. Reference:
   ``make_brax_baselines_sweep.py --algorithm ppo --seeds 1 2 3``.
+- ``match_brax_no_cap``: ``match_brax_4x32`` with the obs statistics updated
+  before the gradient steps and Brax' sigma, softplus + 1e-3, in place of the
+  default bounded by 1.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -292,6 +295,15 @@ SPACES["match_brax_4x32"] = variant(
     model_config__num_layers=fixed(4),
     model_config__num_modules=fixed(1),
 )
+SPACES["match_brax_no_cap"] = dataclasses.replace(
+    SPACES["match_brax_4x32"],
+    params=SPACES["match_brax_4x32"].params
+    | {
+        "obs_stats_update": fixed("before"),
+        "model_config.dist_scale_bounds": fixed(1e-3),  # A number: softplus + floor
+    },
+    runs_per_agent=3,
+)
 
 SWEEP_NAMES = {
     "main": "PPO ensemble",
@@ -304,6 +316,7 @@ SWEEP_NAMES = {
     "pomdp_brax": "PPO ensemble POMDP (positions or velocities only), Brax-like defaults",
     "match_brax": "PPO ensemble vs Brax, 5x(2x32) MLP actor",
     "match_brax_4x32": "PPO ensemble vs Brax, single 4x32 MLP actor",
+    "match_brax_no_cap": "PPO ensemble vs Brax, single 4x32 MLP actor, no sigma cap",
 }
 
 
