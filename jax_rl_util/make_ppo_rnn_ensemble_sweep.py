@@ -40,11 +40,11 @@ Spaces:
   memoryless MLP fails and the RNNs are needed. Positions only needs a few
   steps of memory (velocities from differences); velocities only needs to
   integrate over the whole episode.
-- ``pomdp_memory``: ``pomdp_brax`` on hopper, halfcheetah and ant, with a
-  critic that has memory for the RNN actors: one module of 2x256 of the
-  actor's model. The MLP keeps the 5x256 MLP critic. LRU actor and critic
-  use layer norm. One sweep per model, since a grid can't pair actor and
-  critic.
+- ``pomdp_memory``: ``pomdp_brax`` on hopper, halfcheetah and ant. Separates
+  what memory does in the actor and in the critic: MLP actor and critic,
+  BPTT actor with the 5x256 MLP critic, and BPTT actor with a BPTT critic
+  (256 units followed by a 2x256 MLP). One sweep each, since a grid can't
+  pair actor and critic.
 - ``match_brax``, ``match_brax_4x32``: why the MLP trails Brax PPO on hopper.
   The 5x(2x32) ensemble actor and Brax' single 4x32 MLP, as two spaces,
   since a grid can't pair num_modules with num_layers. Reference:
@@ -294,20 +294,6 @@ SPACES["pomdp_brax"] = dataclasses.replace(
     runs_per_agent=8,
 )
 
-
-def _recurrent(model_name, norm=None):
-    """Fixed params for an RNN actor with a wide critic of the same model."""
-    return {
-        "model_config.model_name": fixed(model_name),
-        "model_config.layer_config.norm": fixed(norm),
-        "critic_config.model_name": fixed(model_name),
-        "critic_config.hidden_size": fixed(256),
-        "critic_config.num_layers": fixed(2),
-        "critic_config.num_modules": fixed(1),
-        "critic_config.layer_config.norm": fixed(norm),
-    }
-
-
 SPACES["pomdp_memory"] = dataclasses.replace(
     SPACES["pomdp_brax"],
     params=SPACES["pomdp_brax"].params
@@ -318,8 +304,15 @@ SPACES["pomdp_memory"] = dataclasses.replace(
     splits=(
         {
             "MLP": {"model_config.model_name": fixed("mlp")},
-            "BPTT": _recurrent("bptt"),
-            "LRU + layer norm": _recurrent("lru", norm="layer"),
+            "BPTT, MLP critic": {"model_config.model_name": fixed("bptt")},
+            "BPTT, BPTT critic": {
+                "model_config.model_name": fixed("bptt"),
+                "critic_config.model_name": fixed("bptt"),
+                "critic_config.hidden_size": fixed(256),
+                "critic_config.num_layers": fixed(1),
+                "critic_config.num_modules": fixed(1),
+                "critic_config.output_layers": fixed([256, 256]),
+            },
         },
     ),
     runs_per_agent=1,
@@ -392,7 +385,7 @@ SWEEP_NAMES = {
     "envs": "PPO ensemble parallel envs",
     "brax": "PPO ensemble, Brax-like defaults",
     "pomdp_brax": "PPO ensemble POMDP (positions or velocities only), Brax-like defaults",
-    "pomdp_memory": "PPO ensemble POMDP, critics with memory:",
+    "pomdp_memory": "PPO ensemble POMDP, memory in actor or critic:",
     "match_brax": "PPO ensemble vs Brax, 5x(2x32) MLP actor",
     "match_brax_4x32": "PPO ensemble vs Brax, single 4x32 MLP actor",
     "match_brax_no_cap": "PPO ensemble vs Brax, single 4x32 MLP actor, no sigma cap",
