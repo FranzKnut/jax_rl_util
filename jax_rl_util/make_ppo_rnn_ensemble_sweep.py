@@ -40,6 +40,11 @@ Spaces:
   memoryless MLP fails and the RNNs are needed. Positions only needs a few
   steps of memory (velocities from differences); velocities only needs to
   integrate over the whole episode.
+- ``match_brax``, ``match_brax_4x32``: why the MLP trails Brax PPO on hopper.
+  Obs statistics updated after vs before the gradient steps (Brax: before),
+  with the 5x(2x32) ensemble actor and with Brax' single 4x32 MLP. Two
+  spaces, since a grid can't pair num_modules with num_layers. Reference:
+  ``make_brax_baselines_sweep.py --algorithm ppo --seeds 1 2 3``.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -271,6 +276,22 @@ SPACES["pomdp_brax"] = dataclasses.replace(
     # A brax-space run took 4 min on a datalab GPU (hopper, MLP); 8 jobs stay under the queue limit
     runs_per_agent=8,
 )
+SPACES["match_brax"] = dataclasses.replace(
+    BRAX,
+    params=BRAX.params
+    | {
+        "seed": grid(1, 2, 3),
+        "obs_stats_update": grid("after", "before"),
+        "env_params.env_name": grid("hopper", "halfcheetah"),
+        "model_config.model_name": fixed("mlp"),
+    },
+    runs_per_agent=6,
+)
+SPACES["match_brax_4x32"] = variant(
+    SPACES["match_brax"],
+    model_config__num_layers=fixed(4),
+    model_config__num_modules=fixed(1),
+)
 
 SWEEP_NAMES = {
     "main": "PPO ensemble",
@@ -281,6 +302,8 @@ SWEEP_NAMES = {
     "envs": "PPO ensemble parallel envs",
     "brax": "PPO ensemble, Brax-like defaults",
     "pomdp_brax": "PPO ensemble POMDP (positions or velocities only), Brax-like defaults",
+    "match_brax": "PPO ensemble vs Brax, 5x(2x32) MLP actor",
+    "match_brax_4x32": "PPO ensemble vs Brax, single 4x32 MLP actor",
 }
 
 

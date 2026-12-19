@@ -65,6 +65,7 @@ class BraxBaselineConfig(LoggableConfig):
     # "ppo" or "sac". None uses the env's algorithm in TRAIN_FNS. "ppo" also works for the envs
     # trained with SAC by default (hopper, walker2d), with the settings in PPO_TRAIN_FNS.
     algorithm: str | None = None
+    seed: int | None = None  # None: the env's seed in TRAIN_FNS
 
 
 # We determined some reasonable hyperparameters offline and share them here.
@@ -434,9 +435,13 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
         model_filename += f"/{config.env_config.init_kwargs.get('backend')}"
     if config.algorithm is not None and config.algorithm != _algorithm_of(get_train_fn(env_name)):
         # Keep the policy of the env's default algorithm
-        model_filename += f"/{env_name}_{config.algorithm}.ckpt"
+        model_filename += f"/{env_name}_{config.algorithm}"
     else:
-        model_filename += f"/{env_name}.ckpt"
+        model_filename += f"/{env_name}"
+    if config.seed is not None:
+        # Keep parallel seeds and the default policy apart
+        model_filename += f"_seed{config.seed}"
+    model_filename += ".ckpt"
 
     wrap_env_fn = None
     ppo_config = {
@@ -479,6 +484,8 @@ def train_brax_baseline(config: BraxBaselineConfig, logger=DummyLogger()):
     )
 
     algorithm = _algorithm_of(_train_fn)
+    if config.seed is not None:
+        _train_fn = functools.partial(_train_fn, seed=config.seed)
 
     # Set num_timesteps in _train_fn if specified in config
     if config.num_timesteps is not None:

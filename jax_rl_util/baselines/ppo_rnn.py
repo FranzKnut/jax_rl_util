@@ -87,7 +87,8 @@ class PPOParams(RLParams):
     about 50M env steps, stochastic evals on 128 envs. Values and advantages are recomputed
     in every minibatch with the current critic (``gae_mode="minibatch"``). What remains
     different from Brax: the obs statistics are updated after the gradient steps (Brax updates
-    them before, so its loss sees other inputs than the rollout policy did), the entropy of the
+    them before, so its loss sees other inputs than the rollout policy did; set
+    ``obs_stats_update="before"`` for that), the entropy of the
     tanh-squashed Normal uses quadrature (Brax a single sample), and the networks (see the
     trainers). Sweeps before 2026-12-18 ran with other defaults, see `PRE_BRAX_DEFAULTS`.
     """
@@ -109,6 +110,8 @@ class PPOParams(RLParams):
         )
     )
     normalize_obs: bool = True
+    # When a rollout enters the obs statistics: "before" (Brax) or "after" its gradient steps
+    obs_stats_update: Literal["after", "before"] = "after"
     normalize_gae: bool = True
     gamma: float = 0.95
 
@@ -1269,6 +1272,15 @@ def make_train(
                 )
                 rollout = traj_batch
 
+            def _update_obs_statistics(state):
+                return {
+                    **state,
+                    "obs": running_statistics.update(state["obs"], traj_batch.obs),
+                }
+
+            if config.normalize_obs and config.obs_stats_update == "before":
+                _normalizer_state = _update_obs_statistics(_normalizer_state)
+
             # Swap axes to make batch major
             batch_major = jax.tree_util.tree_map(
                 lambda x: jnp.swapaxes(x, 0, 1), (rollout, gae, val)
@@ -1502,12 +1514,9 @@ def make_train(
                     train_state.cons_state.reg_strength
                 )
 
-            # UPDATE NORMALIZER after the loss, which must see the rollout's statistics
-            if config.normalize_obs:
-                _normalizer_state = {
-                    **_normalizer_state,
-                    "obs": running_statistics.update(_normalizer_state["obs"], traj_batch.obs),
-                }
+            # UPDATE NORMALIZER
+            if config.normalize_obs and config.obs_stats_update == "after":
+                _normalizer_state = _update_obs_statistics(_normalizer_state)
             _normalizer_state = _update_reward_statistics(
                 _normalizer_state, traj_batch.reward, traj_batch.done
             )

@@ -17,9 +17,9 @@ envs that train with SAC by default:
     poetry run python jax_rl_util/make_brax_baselines_sweep.py --algorithm ppo \
         --envs hopper walker2d --backends spring
 
-The seed is fixed in `TRAIN_FNS`, so there is nothing to gain from sweeping
-over seeds here. Trained models are saved per environment and backend under
-``baselines/trained``, so runs force re-training instead of loading them.
+The seed is fixed in `TRAIN_FNS` unless ``--seeds`` is given. Trained models are
+saved per environment, backend and given seed under ``baselines/trained``, so
+runs force re-training instead of loading them.
 """
 
 import argparse
@@ -84,6 +84,7 @@ if __name__ == "__main__":
         parser.add_argument(
             "--algorithm", choices=["ppo", "sac"], help="Default: each env's algorithm in TRAIN_FNS"
         )
+        parser.add_argument("--seeds", nargs="+", type=int, help="Default: the seed in TRAIN_FNS")
         args = parser.parse_known_args()[0]
         params = copy.deepcopy(PARAMS)
         env_params = params["env_config"]["parameters"]
@@ -93,9 +94,13 @@ if __name__ == "__main__":
             env_params["init_kwargs"]["parameters"]["backend"] = {"values": args.backends}
         if args.algorithm:
             params["algorithm"] = {"value": args.algorithm}
+        if args.seeds:
+            params["seed"] = {"values": args.seeds}
         backends = env_params["init_kwargs"]["parameters"]["backend"]["values"]
         algorithm = f" {args.algorithm.upper()}" if args.algorithm else ""
         name = f"brax baselines{algorithm} ({', '.join(backends)})"
+        if args.seeds:
+            name += f" seeds {' '.join(map(str, args.seeds))}"
         create_sweep(
             make_sweep_config(
                 params,
