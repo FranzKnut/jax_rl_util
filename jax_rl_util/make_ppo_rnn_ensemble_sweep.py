@@ -40,12 +40,27 @@ Spaces:
   memoryless MLP fails and the RNNs are needed. Positions only needs a few
   steps of memory (velocities from differences); velocities only needs to
   integrate over the whole episode.
+- ``pomdp_memory``: ``pomdp_brax`` on hopper, halfcheetah and ant, with a
+  critic that has memory for the RNN actors: one module of 2x256 of the
+  actor's model. The MLP keeps the 5x256 MLP critic. LRU actor and critic
+  use layer norm. One sweep per model, since a grid can't pair actor and
+  critic.
 - ``match_brax``, ``match_brax_4x32``: why the MLP trails Brax PPO on hopper.
   The 5x(2x32) ensemble actor and Brax' single 4x32 MLP, as two spaces,
   since a grid can't pair num_modules with num_layers. Reference:
   ``make_brax_baselines_sweep.py --algorithm ppo --seeds 1 2 3``.
 - ``match_brax_no_cap``: ``match_brax_4x32`` with Brax' sigma, softplus + 1e-3,
   in place of the default bounded by 1.
+- ``memory_chain``: bsuite MemoryChain (gymnax), where a bit shown only at the
+  first step has to be recalled at the end, for 1 + ``memory_length`` steps.
+  A memoryless policy scores 0 on average, a perfect one 1. Lengths go past
+  the BPTT window (``rollout_horizon`` = 20), to see where truncated BPTT
+  stops learning. Brax-like defaults with gamma 0.99. RTRRL counterpart:
+  ``RTRRL/rtrrl/make_memory_chain_sweep.py``.
+- ``popjym``: the whole popjym (POPGym) suite, 13 games x Easy/Medium/Hard
+  (`POPJYM_ENVS`), all made to need memory. One sweep per difficulty, so
+  Easy can run first. Brax-like defaults with gamma 0.99. RTRRL counterpart:
+  ``RTRRL/rtrrl/make_popjym_sweep.py``.
 
 Online models such as ``rflo`` or ``lru_rtrl`` are trained with their BPTT
 counterparts, see `ppo_rnn_ensemble.MODEL_DOWNCAST`.
@@ -60,6 +75,7 @@ from jax_rl_util.baselines.ppo_rnn_ensemble import (
     PPOEnsembleParams,
     train_and_eval,
 )
+from jax_rl_util.envs import POPJYM_ENVS
 from jax_rl_util.util.logging_util import with_logger
 from jax_rl_util.util.sweeping import (
     Space,
@@ -277,6 +293,37 @@ SPACES["pomdp_brax"] = dataclasses.replace(
     # A brax-space run took 4 min on a datalab GPU (hopper, MLP); 8 jobs stay under the queue limit
     runs_per_agent=8,
 )
+
+
+def _recurrent(model_name, norm=None):
+    """Fixed params for an RNN actor with a wide critic of the same model."""
+    return {
+        "model_config.model_name": fixed(model_name),
+        "model_config.layer_config.norm": fixed(norm),
+        "critic_config.model_name": fixed(model_name),
+        "critic_config.hidden_size": fixed(256),
+        "critic_config.num_layers": fixed(2),
+        "critic_config.num_modules": fixed(1),
+        "critic_config.layer_config.norm": fixed(norm),
+    }
+
+
+SPACES["pomdp_memory"] = dataclasses.replace(
+    SPACES["pomdp_brax"],
+    params=SPACES["pomdp_brax"].params
+    | {
+        "seed": grid(1, 2, 3, 4),
+        "env_params.env_name": grid("hopper", "halfcheetah", "ant"),
+    },
+    splits=(
+        {
+            "MLP": {"model_config.model_name": fixed("mlp")},
+            "BPTT": _recurrent("bptt"),
+            "LRU + layer norm": _recurrent("lru", norm="layer"),
+        },
+    ),
+    runs_per_agent=1,
+)
 SPACES["match_brax"] = dataclasses.replace(
     BRAX,
     params=BRAX.params
@@ -301,6 +348,41 @@ SPACES["match_brax_no_cap"] = dataclasses.replace(
     runs_per_agent=3,
 )
 
+# Recall horizons of the memory_chain space, shared with the RTRRL sweep
+MEMORY_LENGTHS = (5, 10, 20, 50, 100)
+
+SPACES["memory_chain"] = dataclasses.replace(
+    BRAX,
+    params=BRAX.params
+    | {
+        "seed": grid(1, 2, 3),
+        "gamma": fixed(0.99),  # The reward comes memory_length steps after the cue
+        "env_params.env_name": fixed("MemoryChain-bsuite"),
+        "env_params.max_ep_length": fixed(1000),  # The env ends after memory_length + 1 steps
+        "env_params.init_kwargs": fixed({}),  # No brax backend for gymnax; num_bits stays 1
+        "env_params.step_kwargs.memory_length": grid(*MEMORY_LENGTHS),
+    },
+    runs_per_agent=10,  # GPU time not measured; 20 updates of 64 envs took 40 s on a CPU
+)
+
+SPACES["popjym"] = dataclasses.replace(
+    BRAX,
+    params=BRAX.params
+    | {
+        "seed": grid(1, 2, 3),
+        "gamma": fixed(0.99),  # As in the POPGym baselines
+        "env_params.max_ep_length": fixed(1000),  # Longest game: RepeatFirstHard, 832 steps
+        "env_params.init_kwargs": fixed({}),  # No brax backend for popjym
+    },
+    splits=(
+        {
+            level: {"env_params.env_name": grid(*envs)}
+            for level, envs in POPJYM_ENVS.items()
+        },
+    ),
+    runs_per_agent=12,  # 156 runs and 13 jobs per difficulty; GPU time not measured
+)
+
 SWEEP_NAMES = {
     "main": "PPO ensemble",
     "lrc": "PPO ensemble LRC ablation",
@@ -310,9 +392,12 @@ SWEEP_NAMES = {
     "envs": "PPO ensemble parallel envs",
     "brax": "PPO ensemble, Brax-like defaults",
     "pomdp_brax": "PPO ensemble POMDP (positions or velocities only), Brax-like defaults",
+    "pomdp_memory": "PPO ensemble POMDP, critics with memory:",
     "match_brax": "PPO ensemble vs Brax, 5x(2x32) MLP actor",
     "match_brax_4x32": "PPO ensemble vs Brax, single 4x32 MLP actor",
     "match_brax_no_cap": "PPO ensemble vs Brax, single 4x32 MLP actor, no sigma cap",
+    "memory_chain": "PPO ensemble MemoryChain, recall lengths 5 to 100",
+    "popjym": "PPO ensemble popjym",
 }
 
 

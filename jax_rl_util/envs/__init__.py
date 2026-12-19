@@ -8,6 +8,28 @@ from dataclasses import dataclass, field
 
 BRAX_ENVS_POS_DIMS = {"ant": 2, "halfcheetah": 1, "humanoid": 2}
 
+# popjym (POPGym in jax) games; each comes as <game>Easy, <game>Medium and <game>Hard.
+# NoisyStatelessMetaCartPole is left out: it calls jax.tree_map, removed in jax 0.6.
+POPJYM_GAMES = (
+    "Autoencode",
+    "Battleship",
+    "StatelessCartPole",
+    "NoisyStatelessCartPole",
+    "Concentration",
+    "CountRecall",
+    "HigherLower",
+    "Minesweeper",
+    "MultiArmedBandit",
+    "StatelessPendulum",
+    "NoisyStatelessPendulum",
+    "RepeatFirst",
+    "RepeatPrevious",
+)
+POPJYM_ENVS = {
+    level: tuple(f"{game}{level}" for game in POPJYM_GAMES)
+    for level in ("Easy", "Medium", "Hard")
+}
+
 
 @dataclass(frozen=True, eq=True)
 class EnvironmentConfig:
