@@ -57,6 +57,10 @@ Spaces:
   the BPTT window (``rollout_horizon`` = 20), to see where truncated BPTT
   stops learning. Brax-like defaults with gamma 0.99. RTRRL counterpart:
   ``RTRRL/rtrrl/make_memory_chain_sweep.py``.
+- ``consolidation``: EWC vs SI tracking for finetuning, rerun of sweep
+  80l0zj6o (killed by a wandb login timeout) on the Brax-like defaults.
+  BPTT, LRU and LRC on all envs but humanoid. No baseline arm, since
+  training ignores consolidation while cons_factor=0.
 - ``popjym``: the whole popjym (POPGym) suite, 13 games x Easy/Medium/Hard
   (`POPJYM_ENVS`), all made to need memory. One sweep per difficulty, so
   Easy can run first. Brax-like defaults with gamma 0.99. RTRRL counterpart:
@@ -377,6 +381,18 @@ SPACES["popjym"] = dataclasses.replace(
     runs_per_agent=12,  # 156 runs and 13 jobs per difficulty; GPU time not measured
 )
 
+SPACES["consolidation"] = dataclasses.replace(
+    BRAX,
+    params=BRAX.params
+    | {
+        # Humanoid revisited later, it is the most expensive env
+        "env_params.env_name": grid("hopper", "halfcheetah", "ant", "walker2d"),
+        "model_config.model_name": grid("bptt", "lru", "lrc"),
+        "cons_config.cons_type": grid("ewc", "si"),
+    },
+    runs_per_agent=1,  # Run time with tracking on 2048 envs not measured yet
+)
+
 SWEEP_NAMES = {
     "main": "PPO ensemble",
     "lrc": "PPO ensemble LRC ablation",
@@ -392,6 +408,7 @@ SWEEP_NAMES = {
     "match_brax_no_cap": "PPO ensemble vs Brax, single 4x32 MLP actor, no sigma cap",
     "memory_chain": "PPO ensemble MemoryChain, recall lengths 5 to 100",
     "popjym": "PPO ensemble popjym",
+    "consolidation": "PPO ensemble weight consolidation (EWC vs SI), Brax-like defaults",
 }
 
 
