@@ -7,7 +7,9 @@ sweep config with `make_sweep_config` and hands it to `create_sweep`:
     create_sweep(sweep_config, MyConfig())
 
 Every such script then accepts ``--dry-run``, ``--project`` and ``--entity``
-on the command line (see `SweepConfig`). Scripts that run the trials
+on the command line, plus answers to the questions `create_sweep_interactively`
+would otherwise ask (``--name``, ``--gpu``, ``--allow_dirty``, ``--server``,
+``--workspace``; see `SweepConfig`). Scripts that run the trials
 themselves check `is_trial_run` first.
 
 wandb, pandas and tqdm are imported lazily, since they are not dependencies
@@ -41,6 +43,12 @@ class SweepConfig:
     dry_run: bool = False  # print the config without creating the sweep
     sweep_dir: str | None = None  # folder for the sweep's .md; overrides the script's
     runs_per_agent: int | None = None  # trials per agent job; overrides the script's
+    # Answers to `create_sweep_interactively`'s questions; unset ones are asked.
+    name: str | None = None  # sweep name; "" keeps the script's
+    gpu: bool | None = None  # run on GPU nodes; overrides the script's
+    allow_dirty: bool | None = None  # create the sweep despite uncommitted changes
+    server: str | None = None  # start agents there right away; "" starts none
+    workspace: bool | None = None  # save a wandb workspace for the sweep
 
 
 # Building sweep configs
@@ -469,9 +477,16 @@ def create_sweep_interactively(
     needs_gpu: bool | None = None,
     runs_per_agent: int | None = None,
     sweep_dir: str = "sweeps",
+    name: str | None = None,
+    allow_dirty: bool | None = None,
+    server: str | None = None,
+    workspace: bool | None = None,
     **kwargs,
 ) -> str:
     """Create a wandb sweep, asking for confirmation and a sweep name.
+
+    Every question whose answer is passed (not None) is skipped, so scripts
+    and agents can create sweeps without a terminal.
 
     A description of the sweep is written to ``<sweep_dir>/<name>.md``.
     For more info on the config format, see the wandb documentation.
@@ -508,6 +523,17 @@ def create_sweep_interactively(
         run.
     sweep_dir : str, optional
         Folder for the sweep's description, created if missing.
+    name : str, optional
+        Sweep name; ``""`` keeps the config's name. If not given, asked.
+    allow_dirty : bool, optional
+        Whether to create the sweep although `config_repo_dir` has
+        uncommitted changes; False raises. If not given, asked.
+    server : str, optional
+        Server to start agents on right after creating the sweep; ``""``
+        starts none. If not given, asked (default vsc5).
+    workspace : bool, optional
+        Whether to save a wandb workspace for the sweep with
+        `workspaces.make_sweep_workspace`. If not given, asked.
     **kwargs
         Passed on to `wandb.sweep`.
 
@@ -530,7 +556,8 @@ def create_sweep_interactively(
     for k, v in swept.items():
         if _is_swept(v):
             print(f"- {k}: {_format_values(v)}")
-    name = input(f'Enter custom sweep name ("{sweep_config.get("name", "")}"):  ')
+    if name is None:
+        name = input(f'Enter custom sweep name ("{sweep_config.get("name", "")}"):  ')
     if needs_gpu is None:
         needs_gpu = input("Run on GPU? (y/n): ").lower() == "y"
 
@@ -541,7 +568,10 @@ def create_sweep_interactively(
                 f"Git repository at {os.path.abspath(config_repo_dir)} has uncommitted changes.\n"
                 "Please commit or stash them before creating a sweep."
             )
-            input("Press Enter to continue anyway, or Ctrl+C to abort.")
+            if allow_dirty is None:
+                input("Press Enter to continue anyway, or Ctrl+C to abort.")
+            elif not allow_dirty:
+                raise RuntimeError("Uncommitted changes; pass allow_dirty=True to continue.")
         git_hash = _git(config_repo_dir, "rev-parse", "--short", "HEAD")
         print(f"Git hash for sweep: {git_hash}")
 
@@ -571,6 +601,15 @@ def create_sweep_interactively(
     if based_on_sweep is not None:
         lines.append(f"Based on sweep: {based_on_sweep}")
     lines.append(f"URL: https://wandb.ai/{entity}/{project}/sweeps/{sweep_id}")
+    if workspace is None:
+        workspace = input("Save a wandb workspace for the sweep? (Y/n): ").lower() != "n"
+    if workspace:
+        from jax_rl_util.util.workspaces import make_sweep_workspace
+
+        try:
+            lines.append(f"Workspace: {make_sweep_workspace(sweep_path).url}")
+        except Exception as e:  # the sweep exists already, so still write its .md
+            print(f"Workspace not saved: {e!r}")
     if print_agent_command:
         launch = launch_command(sweep_path, est_runs, needs_gpu, runs_per_agent)
         lines.append(f"Launch: {launch}")
@@ -578,9 +617,8 @@ def create_sweep_interactively(
         print(launch)
     with open(os.path.join(sweep_dir, f"{name}.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    server = input(f"Start agents for sweep {sweep_path} on server now? (vsc5): ")
-    if server == "":
-        server = "vsc5"
+    if server is None:
+        server = input(f"Start agents for sweep {sweep_path} on server now? (vsc5): ") or "vsc5"
     if server:
         print("Starting agents...")
         os.system(launch+f" --server {server}")
@@ -622,6 +660,10 @@ def create_sweep(
     needs_gpu: bool | None = None,
     runs_per_agent: int | None = None,
     sweep_dir: str = "sweeps",
+    name: str | None = None,
+    allow_dirty: bool | None = None,
+    server: str | None = None,
+    workspace: bool | None = None,
 ) -> str:
     """Print or create a sweep, as chosen by the `SweepConfig` command line options.
 
@@ -654,6 +696,9 @@ def create_sweep(
         See `create_sweep_interactively`; ``--runs_per_agent`` overrides it.
     sweep_dir : str, optional
         Folder for the sweep's description; ``--sweep_dir`` overrides it.
+    name, allow_dirty, server, workspace : optional
+        See `create_sweep_interactively`; the command line options of the
+        same names override them.
 
     Returns
     -------
@@ -661,6 +706,7 @@ def create_sweep(
         Sweep path ``<entity>/<project>/<sweep_id>``, or ``"dry-run"``.
     """
     options = parse_sweep_args()
+    needs_gpu = needs_gpu if options.gpu is None else options.gpu
     if options.dry_run:
         pprint(sweep_config)
         est_runs = _check_num_runs(sweep_config, num_runs)
@@ -681,6 +727,10 @@ def create_sweep(
         needs_gpu=needs_gpu,
         runs_per_agent=options.runs_per_agent or runs_per_agent,
         sweep_dir=options.sweep_dir or sweep_dir,
+        name=name if options.name is None else options.name,
+        allow_dirty=allow_dirty if options.allow_dirty is None else options.allow_dirty,
+        server=server if options.server is None else options.server,
+        workspace=workspace if options.workspace is None else options.workspace,
     )
     return sweep_path
 
