@@ -23,6 +23,7 @@ from jax_rtrl.models.consolidation import (
     WeightConsolidation,
     WeightConsolidationConfig,
     WeightConsolidationState,
+    fisher_diagonal,
     init_weight_consolidation_state,
 )
 from jax_rtrl.util.checkpointing import (
@@ -594,59 +595,6 @@ def raw_log_prob(pi: distrax.Distribution, raw: jax.Array) -> jax.Array:
         inner = squash(pi.distribution, raw)
         return raw_log_prob(pi.distribution, raw) - pi.bijector.forward_log_det_jacobian(inner)
     return pi.log_prob(raw)
-
-
-def policy_fisher(apply_policy, params, windows, rng, chunk_size: int = 64):
-    """
-    Estimate the diagonal Fisher information of a recurrent policy per step.
-
-    Parameters
-    ----------
-    apply_policy : Callable
-        Maps params and one window (leaves of shape (H, ...)) to the action distribution.
-    params : PyTree
-        Params to evaluate the policy at.
-    windows : PyTree
-        Rollout windows, leaves of shape (N, H, ...).
-    rng : jax.Array
-        Key for sampling actions.
-    chunk_size : int
-        Windows to differentiate in parallel; a remainder of N is dropped.
-
-    Returns
-    -------
-    PyTree
-        Mean squared gradient of the policy's log-probability, structured like ``params``.
-
-    Notes
-    -----
-    Actions are sampled from the policy itself. Steps are then independent given the
-    observations and their gradients have zero mean, so the squared gradient of a window's
-    summed log-probability is, in expectation, the sum of the per-step squares.
-    """
-    n, horizon = jax.tree.leaves(windows)[0].shape[:2]
-    chunk_size = min(chunk_size, n)
-    n_chunks = n // chunk_size
-
-    def _squared_grad(window, key):
-        def _log_prob(p):
-            pi = apply_policy(p, window)
-            raw = jax.lax.stop_gradient(raw_sample(pi, key))
-            return raw_log_prob(pi, raw).sum()
-
-        return jax.tree.map(jnp.square, jax.grad(_log_prob)(params))
-
-    def _add_chunk(total, xs):
-        squares = jax.vmap(_squared_grad)(*xs)
-        return jax.tree.map(lambda t, s: t + s.sum(axis=0), total, squares), None
-
-    keys = jax.random.split(rng, n_chunks * chunk_size)
-    chunks = jax.tree.map(
-        lambda x: x[: n_chunks * chunk_size].reshape(n_chunks, chunk_size, *x.shape[1:]),
-        (windows, keys),
-    )
-    total, _ = jax.lax.scan(_add_chunk, jax.tree.map(jnp.zeros_like, params), chunks)
-    return jax.tree.map(lambda t: t / (n_chunks * chunk_size * horizon), total)
 
 
 class Transition(NamedTuple):
@@ -1566,10 +1514,13 @@ def make_train(
                 # strengths and move theta_ref to the new params
                 train_state, rng = update_state
                 if cons_config.cons_type == "ewc":
-                    rng, _rng_windows, _rng_fisher = jax.random.split(rng, 3)
+                    # Leave rng alone, so that EWC and SI runs train identically
+                    _rng_windows, _rng_fisher = jax.random.split(jax.random.fold_in(rng, 1))
                     windows = _sample_windows(traj_batch, _rng_windows)
 
-                    def _apply_policy(params, window):
+                    def _window_log_prob(params, sample):
+                        """Log-probability per sqrt(step) of actions sampled for one window."""
+                        window, key = sample
                         # Add a batch axis of size 1
                         window = jax.tree.map(lambda a: a[:, None], window)
                         x = _policy_input(
@@ -1583,12 +1534,16 @@ def make_train(
                             params,
                             jax.tree.map(lambda a: a[0], window.hidden),
                             (x, window.prev_done),
-                            rngs={"default": _rng_fisher},
+                            rngs={"default": key},
                         )
-                        return pi
+                        raw = jax.lax.stop_gradient(raw_sample(pi, key))
+                        return raw_log_prob(pi, raw).sum() / jnp.sqrt(len(window.done))
 
-                    fisher = policy_fisher(
-                        _apply_policy, train_state.params, windows, _rng_fisher
+                    # Actions sampled from the policy have independent, zero mean gradients
+                    # per step, so a window's squared gradient estimates the sum of the squares
+                    keys = jax.random.split(_rng_fisher, len(windows.done))
+                    fisher = fisher_diagonal(
+                        _window_log_prob, train_state.params, (windows, keys)
                     )
                     train_state = train_state.replace(
                         cons_state=consolidation.step(train_state.cons_state, fisher=fisher)

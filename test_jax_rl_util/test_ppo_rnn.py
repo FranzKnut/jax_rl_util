@@ -3,9 +3,6 @@
 import tempfile
 import unittest
 
-import distrax
-import jax
-import jax.numpy as jnp
 import numpy as np
 from jax_rtrl.models.consolidation import WeightConsolidationConfig
 
@@ -14,7 +11,6 @@ from jax_rl_util.baselines.ppo_rnn import (
     apply_resume_defaults,
     calculate_gae_brax,
     has_saved_cons_state,
-    policy_fisher,
     train_and_eval,
 )
 from jax_rl_util.envs import EnvironmentConfig
@@ -125,19 +121,6 @@ class TestPPORNNIntegration(unittest.TestCase):
                     self._config(num_minibatches=2, ckpt_path=path, fresh=False, cons_update=False)
                 )
                 self.assertTrue(np.isfinite(float(reward)))
-
-    def test_policy_fisher_matches_gaussian(self):
-        """Regression: EWC squared the batch-mean gradient, which is near zero here."""
-        rng = np.random.default_rng(0)
-        x = rng.normal(size=(4096, 5)).astype(np.float32)
-        sigma = 0.5
-
-        def policy(params, window):
-            return distrax.Normal(params * window, sigma)
-
-        fisher = policy_fisher(policy, jnp.array(1.5), x, jax.random.key(0))
-        # d/dw log N(a; w x, sigma) has the variance x^2 / sigma^2
-        np.testing.assert_allclose(fisher, (x**2).mean() / sigma**2, rtol=0.1)
 
     def test_cons_factor_without_cons_type_raises(self):
         with self.assertRaises(ValueError):
