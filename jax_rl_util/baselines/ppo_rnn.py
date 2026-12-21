@@ -170,6 +170,8 @@ class PPOParams(RLParams):
     cons_config: WeightConsolidationConfig = field(default_factory=WeightConsolidationConfig)
     cons_factor: float = 0.0  # Weight of the consolidation loss, 0 only tracks the state
     cons_update: bool = True  # Update the state during training, False keeps it fixed
+    # Windows of rollout_horizon steps per update for EWC's Fisher estimate
+    cons_fisher_windows: int = 512
 
 
 # PPOParams defaults before they followed Brax (2026-12-18). Sweep scripts pin them, so their
@@ -594,6 +596,59 @@ def raw_log_prob(pi: distrax.Distribution, raw: jax.Array) -> jax.Array:
     return pi.log_prob(raw)
 
 
+def policy_fisher(apply_policy, params, windows, rng, chunk_size: int = 64):
+    """
+    Estimate the diagonal Fisher information of a recurrent policy per step.
+
+    Parameters
+    ----------
+    apply_policy : Callable
+        Maps params and one window (leaves of shape (H, ...)) to the action distribution.
+    params : PyTree
+        Params to evaluate the policy at.
+    windows : PyTree
+        Rollout windows, leaves of shape (N, H, ...).
+    rng : jax.Array
+        Key for sampling actions.
+    chunk_size : int
+        Windows to differentiate in parallel; a remainder of N is dropped.
+
+    Returns
+    -------
+    PyTree
+        Mean squared gradient of the policy's log-probability, structured like ``params``.
+
+    Notes
+    -----
+    Actions are sampled from the policy itself. Steps are then independent given the
+    observations and their gradients have zero mean, so the squared gradient of a window's
+    summed log-probability is, in expectation, the sum of the per-step squares.
+    """
+    n, horizon = jax.tree.leaves(windows)[0].shape[:2]
+    chunk_size = min(chunk_size, n)
+    n_chunks = n // chunk_size
+
+    def _squared_grad(window, key):
+        def _log_prob(p):
+            pi = apply_policy(p, window)
+            raw = jax.lax.stop_gradient(raw_sample(pi, key))
+            return raw_log_prob(pi, raw).sum()
+
+        return jax.tree.map(jnp.square, jax.grad(_log_prob)(params))
+
+    def _add_chunk(total, xs):
+        squares = jax.vmap(_squared_grad)(*xs)
+        return jax.tree.map(lambda t, s: t + s.sum(axis=0), total, squares), None
+
+    keys = jax.random.split(rng, n_chunks * chunk_size)
+    chunks = jax.tree.map(
+        lambda x: x[: n_chunks * chunk_size].reshape(n_chunks, chunk_size, *x.shape[1:]),
+        (windows, keys),
+    )
+    total, _ = jax.lax.scan(_add_chunk, jax.tree.map(jnp.zeros_like, params), chunks)
+    return jax.tree.map(lambda t: t / (n_chunks * chunk_size * horizon), total)
+
+
 class Transition(NamedTuple):
     """A transition used in batch updates."""
 
@@ -1006,6 +1061,14 @@ def make_train(
                     [x, prev_act, prev_rew.reshape((*x.shape[:-1], 1))], axis=-1
                 )
             return x
+
+        def _sample_windows(traj, key):
+            """Draw cons_fisher_windows random windows (N, H, ...) from a rollout (T, B, ...)."""
+            T, B = traj.done.shape[:2]
+            H = min(config.rollout_horizon, T)
+            idx = jax.random.permutation(key, (T // H) * B)[: config.cons_fisher_windows]
+            t = (idx // B)[:, None] * H + jnp.arange(H)
+            return jax.tree.map(lambda x: x[t, (idx % B)[:, None]], traj)
 
         def _update_reward_statistics(_normalizer_state, rewards, dones):
             """Update the reward statistics with a rollout of shape (T, B)."""
@@ -1436,7 +1499,7 @@ def make_train(
                         )
                     old_params = train_state.params
                     train_state = train_state.apply_gradients(grads=total_grads)
-                    if track_cons:
+                    if track_cons and cons_config.cons_type == "si":
                         # Importance from the PPO loss only. SI sums the gradient of the
                         # objective times the applied update, so pass the negative loss gradient.
                         updates = jax.tree.map(
@@ -1499,15 +1562,43 @@ def make_train(
             )
 
             if track_cons:
-                # Consolidate after each update: SI turns the accumulated importance into
-                # regularization strengths, both SI and EWC move theta_ref to the new params
-                train_state = update_state[0]
+                # Consolidate once per update: turn the importance into regularization
+                # strengths and move theta_ref to the new params
+                train_state, rng = update_state
+                if cons_config.cons_type == "ewc":
+                    rng, _rng_windows, _rng_fisher = jax.random.split(rng, 3)
+                    windows = _sample_windows(traj_batch, _rng_windows)
+
+                    def _apply_policy(params, window):
+                        # Add a batch axis of size 1
+                        window = jax.tree.map(lambda a: a[:, None], window)
+                        x = _policy_input(
+                            window.obs,
+                            window.prev_action,
+                            window.prev_reward,
+                            window.prev_done,
+                            _normalizer_state,
+                        )
+                        _, pi, _ = network.apply(
+                            params,
+                            jax.tree.map(lambda a: a[0], window.hidden),
+                            (x, window.prev_done),
+                            rngs={"default": _rng_fisher},
+                        )
+                        return pi
+
+                    fisher = policy_fisher(
+                        _apply_policy, train_state.params, windows, _rng_fisher
+                    )
+                    train_state = train_state.replace(
+                        cons_state=consolidation.step(train_state.cons_state, fisher=fisher)
+                    )
                 train_state = train_state.replace(
                     cons_state=consolidation.episode(
                         train_state.cons_state, train_state.params
                     )
                 )
-                update_state = (train_state, update_state[-1])
+                update_state = (train_state, rng)
                 loss_info["consolidation_strength"] = optax.global_norm(
                     train_state.cons_state.reg_strength
                 )
