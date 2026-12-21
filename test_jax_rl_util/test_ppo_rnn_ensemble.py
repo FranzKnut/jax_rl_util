@@ -126,5 +126,44 @@ class TestPPOEnsembleIntegration(unittest.TestCase):
             self.assertEqual((critic.model_name, critic.layers), ("mlp", (16, 16)))
 
 
+
+class TestActorLearningRate(unittest.TestCase):
+    def test_actor_lr_factor_scales_only_actor_updates(self):
+        """actor_lr_factor scales the actor's Adam updates and leaves the critic's alone."""
+        import jax.numpy as jnp
+        import optax
+
+        from jax_rl_util.baselines.ppo_rnn_ensemble import EnsembleActorCritic
+        from jax_rl_util.optimizers import OptimizerConfig
+
+        obs, dones = jnp.zeros((3, 2, 8)), jnp.zeros((3, 2))
+        updates = {}
+        for factor in (1.0, 10.0):
+            base = PPOEnsembleParams()
+            config = base.from_dict(base.to_dict() | {"actor_lr_factor": factor})
+            model = EnsembleActorCritic(action_dim=6, discrete=False, config=config)
+            variables = model.init(
+                {"params": jax.random.PRNGKey(0), "default": jax.random.PRNGKey(1)},
+                None,
+                (obs, dones),
+            )
+            labels = set(jax.tree_util.tree_leaves(model.param_labels(variables)))
+            self.assertEqual(labels, {"train", "actor"} if factor != 1.0 else {"train"})
+            adam = optax.adam(OptimizerConfig(learning_rate=1e-3).learning_rate)
+            transforms = {"train": adam, "frozen": optax.set_to_zero()}
+            if factor != 1.0:
+                transforms["actor"] = optax.chain(adam, optax.scale(factor))
+            tx = optax.multi_transform(transforms, model.param_labels(variables))
+            grads = jax.tree.map(lambda x: jnp.full_like(x, 0.01), variables)
+            step, _ = tx.update(grads, tx.init(variables), variables)
+            cell = step["params"]["cell"]
+            updates[factor] = {
+                part: float(jnp.abs(jax.tree.leaves(cell[part])[0]).max())
+                for part in ("actor", "critic")
+            }
+        np.testing.assert_allclose(updates[10.0]["actor"], 10 * updates[1.0]["actor"], rtol=1e-5)
+        np.testing.assert_allclose(updates[10.0]["critic"], updates[1.0]["critic"], rtol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

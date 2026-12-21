@@ -67,6 +67,10 @@ class PPOEnsembleParams(base_ppo.PPOParams):
     train_encoder: bool = (
         False  # Let gradients flow into the encoder and the shared RNN
     )
+    # Factor on the actor's learning rate, so the actor can be tuned without changing the
+    # separate critic. Adam's updates scale with it, so the actor learns at
+    # actor_lr_factor * optimizer_params.learning_rate. 1.0 keeps one optimizer for all.
+    actor_lr_factor: float = 1.0
 
 
 # PPOEnsembleParams defaults before they followed Brax (2026-12-18), see
@@ -255,16 +259,21 @@ class EnsembleActorCritic(nn.Module):
 
     @nn.nowrap
     def param_labels(self, params):
-        """Label encoder and shared RNN params ``"frozen"`` unless ``train_encoder``, the rest ``"train"``."""
+        """Label encoder and shared RNN params ``"frozen"`` unless ``train_encoder``, the rest ``"train"``.
+
+        With ``actor_lr_factor`` other than 1, the actor's params are labelled ``"actor"``.
+        """
         frozen = () if self.config.train_encoder else ("enc", "rnn")
+
+        separate_actor_lr = self.config.actor_lr_factor != 1.0
 
         def _label(path, _):
             keys = tuple(getattr(k, "key", None) for k in path)
-            return (
-                "frozen"
-                if len(keys) > 2 and keys[1] == "cell" and keys[2] in frozen
-                else "train"
-            )
+            if len(keys) > 2 and keys[1] == "cell" and keys[2] in frozen:
+                return "frozen"
+            if separate_actor_lr and len(keys) > 2 and keys[1] == "cell" and keys[2] == "actor":
+                return "actor"
+            return "train"
 
         return jax.tree_util.tree_map_with_path(_label, params)
 

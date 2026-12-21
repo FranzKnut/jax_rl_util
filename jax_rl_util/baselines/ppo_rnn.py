@@ -950,10 +950,12 @@ def make_train(
         tx = make_optimizer_for_model(config.model.lower(), optimizer_config)
         if hasattr(network, "param_labels"):
             # set_to_zero also keeps weight decay off frozen params
-            tx = optax.multi_transform(
-                {"train": tx, "frozen": optax.set_to_zero()},
-                network.param_labels(network_params),
-            )
+            transforms = {"train": tx, "frozen": optax.set_to_zero()}
+            actor_lr_factor = getattr(config, "actor_lr_factor", 1.0)
+            if actor_lr_factor != 1.0:
+                # Params labelled "actor" get their own optimizer state, scaled updates
+                transforms["actor"] = optax.chain(tx, optax.scale(actor_lr_factor))
+            tx = optax.multi_transform(transforms, network.param_labels(network_params))
         if config.desired_kl:
             # Scales the updates by a factor that adaptive_kl_lr_factor adjusts
             tx = optax.chain(tx, optax.inject_hyperparams(optax.scale)(step_size=1.0))
