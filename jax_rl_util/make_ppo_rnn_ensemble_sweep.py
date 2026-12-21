@@ -61,6 +61,8 @@ Spaces:
   80l0zj6o (killed by a wandb login timeout) on the Brax-like defaults.
   BPTT, LRU and LRC on all envs but humanoid. No baseline arm, since
   training ignores consolidation while cons_factor=0.
+- ``walker_gamma``: walker2d with gamma 0.97 and 0.99. At the per-env 0.997 the
+  critic diverges in the first update (value loss up to 1e12).
 - ``popjym``: the whole popjym (POPGym) suite, 13 games x Easy/Medium/Hard
   (`POPJYM_ENVS`), all made to need memory. One sweep per difficulty, so
   Easy can run first. Brax-like defaults with gamma 0.99. RTRRL counterpart:
@@ -393,6 +395,17 @@ SPACES["consolidation"] = dataclasses.replace(
     runs_per_agent=1,  # Run time with tracking on 2048 envs not measured yet
 )
 
+SPACES["walker_gamma"] = dataclasses.replace(
+    BRAX,
+    params=BRAX.params
+    | {
+        "gamma": grid(0.97, 0.99),  # Overrides GAMMA_PER_ENV
+        "env_params.env_name": fixed("walker2d"),
+        "model_config.model_name": grid("bptt", "lru", "lrc"),
+    },
+    runs_per_agent=4,  # Runs take up to 10 min on a datalab L40S
+)
+
 SWEEP_NAMES = {
     "main": "PPO ensemble",
     "lrc": "PPO ensemble LRC ablation",
@@ -408,6 +421,7 @@ SWEEP_NAMES = {
     "match_brax_no_cap": "PPO ensemble vs Brax, single 4x32 MLP actor, no sigma cap",
     "memory_chain": "PPO ensemble MemoryChain, recall lengths 5 to 100",
     "popjym": "PPO ensemble popjym",
+    "walker_gamma": "PPO ensemble walker2d, gamma 0.97 and 0.99",
     "consolidation": "PPO ensemble weight consolidation (EWC vs SI), Brax-like defaults",
 }
 
@@ -415,6 +429,8 @@ SWEEP_NAMES = {
 def train_with_env_defaults(hparams, logger):
     """
     Train with the env's discount from `GAMMA_PER_ENV` and resolved obs mask.
+
+    A gamma other than the `PPOEnsembleParams` default was set by the sweep and is kept.
 
     A named obs_mask from `OBS_MASKS` (``"positions"`` or ``"velocities"``) becomes
     the env's indices. The run's config keeps the name, which is easier to filter by.
@@ -433,7 +449,9 @@ def train_with_env_defaults(hparams, logger):
         Best eval reward.
     """
     env_name = hparams.env_params.env_name
-    gamma = GAMMA_PER_ENV.get(env_name, hparams.gamma)
+    gamma = hparams.gamma
+    if gamma == PPOEnsembleParams.gamma:
+        gamma = GAMMA_PER_ENV.get(env_name, gamma)
     hparams = replace(hparams, gamma=gamma)
     obs_mask = hparams.env_params.obs_mask
     if isinstance(obs_mask, str):
