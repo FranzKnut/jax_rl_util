@@ -793,8 +793,12 @@ def make_train(
     act_transform_fn=None,
     env: Env = None,
     cons_state: WeightConsolidationState | None = None,
+    eval_env: Env = None,
 ):
     """Create the training function.
+
+    Without ``eval_env``, a given ``env`` is batched here and also used for evaluation. With it,
+    both must already be batched. Gym envs need this, as they keep their state outside `State`.
 
     ``cons_state`` initializes the weight consolidation state, e.g. from a pretrained
     checkpoint, unless one is restored from ``config.ckpt_path``.
@@ -804,11 +808,12 @@ def make_train(
 
     if env is None:
         env, env_info, eval_env = make_wrapped_env(config.env_params, make_eval=True)
+        eval_env = VmapWrapper(eval_env, config.eval_batch_size)
     else:
         env_info = env.env_info
-        eval_env = env
-        env = VmapWrapper(env, config.env_params.batch_size)
-    eval_env = VmapWrapper(eval_env, config.eval_batch_size)
+        if eval_env is None:
+            eval_env = VmapWrapper(env, config.eval_batch_size)
+            env = VmapWrapper(env, config.env_params.batch_size)
     _discrete = env_info["discrete"]
     if env_info["act_clip"]:
         action_clip = jnp.array(env_info["act_clip"])
@@ -1785,8 +1790,9 @@ def train_and_eval(
     act_transform_fn=None,
     env: Env = None,
     cons_state: WeightConsolidationState | None = None,
+    eval_env: Env = None,
 ):
-    """Run training."""
+    """Run training, see `make_train` for the arguments."""
     rng = jax.random.PRNGKey(config.seed)
     logger["best_eval_reward"] = -np.inf
     try:
@@ -1799,6 +1805,7 @@ def train_and_eval(
             act_transform_fn=act_transform_fn,
             env=env,
             cons_state=cons_state,
+            eval_env=eval_env,
         )(rng)
 
         if config.env_params.env_name == "dronegym":
